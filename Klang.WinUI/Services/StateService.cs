@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
@@ -100,6 +100,39 @@ public class SmartPlaylistDef
 
 public class AppState
 {
+    public bool HorizonEnabled { get; set; }
+    public int HorizonPort { get; set; } = HorizonSession.DefaultPort;
+    public int HorizonDrivingPercent { get; set; } = 70;
+    public int HorizonQuietPercent { get; set; } = 15;
+    public bool HorizonPauseAtZeroSpeed { get; set; } = true;
+    public int HorizonZeroSpeedPauseMs { get; set; } = HorizonSession.DefaultZeroSpeedPauseMs;
+    public bool HorizonAutoPlay { get; set; } = true;
+    public bool HorizonOverlay { get; set; } = true;
+    public int HorizonOverlaySeconds { get; set; } = HorizonTrackAnnouncement.DefaultSeconds;
+    // 旧版总开关只用于读取还没有单独设置的方向。
+    public bool? HorizonGamepad { get; set; }
+    public bool? HorizonGamepadPrevious { get; set; }
+    public bool? HorizonGamepadNext { get; set; }
+    internal bool HorizonPreviousEnabled => HorizonGamepadPrevious ?? HorizonGamepad ?? false;
+    internal bool HorizonNextEnabled => HorizonGamepadNext ?? HorizonGamepad ?? true;
+
+    internal void ResetHorizonSettings()
+    {
+        var defaults = new AppState();
+        HorizonEnabled = defaults.HorizonEnabled;
+        HorizonPort = defaults.HorizonPort;
+        HorizonDrivingPercent = defaults.HorizonDrivingPercent;
+        HorizonQuietPercent = defaults.HorizonQuietPercent;
+        HorizonPauseAtZeroSpeed = defaults.HorizonPauseAtZeroSpeed;
+        HorizonZeroSpeedPauseMs = defaults.HorizonZeroSpeedPauseMs;
+        HorizonAutoPlay = defaults.HorizonAutoPlay;
+        HorizonOverlay = defaults.HorizonOverlay;
+        HorizonOverlaySeconds = defaults.HorizonOverlaySeconds;
+        HorizonGamepad = defaults.HorizonGamepad;
+        HorizonGamepadPrevious = defaults.HorizonGamepadPrevious;
+        HorizonGamepadNext = defaults.HorizonGamepadNext;
+    }
+
     public double Volume { get; set; } = 0.85;
     public string PlayMode { get; set; } = "loop_list";
     public string AutoMixLength { get; set; } = "normal";   // 混音时长：short | normal | long
@@ -150,6 +183,7 @@ public class AppState
 
     public string NavSortMode { get; set; } = "default";
     public string NavGroupMode { get; set; } = "none";     // none | artist | album | folder
+    public string PlaylistSortMode { get; set; } = "default";   // 打开自建歌单时的排序（和曲库分开）：default = 自定义顺序，可以拖动
 
     public int WindowWidth { get; set; } = 1280;
     public int WindowHeight { get; set; } = 820;
@@ -170,6 +204,16 @@ public class AppState
     public bool DynamicCover { get; set; } = true;
     public int MvQuality { get; set; } = 1080;              // MV 偏好画质（像素高度），没有这一档时用不超过它的最高画质          // 云端歌曲有动态封面时在封面上播放（网易云，需要登录）
     public int NeteaseCacheLimitMb { get; set; } = 2048;   // 云端缓存上限（每个来源各自计算）
+    public string CloudSaveFolder { get; set; } = "";        // 云端歌曲“保存到曲库”的位置；空 = 音乐\Klang
+
+    // AI 功能（可选，默认关；模型在设置里按需下载）
+    public bool AiEnabled { get; set; }
+    public string AiDevice { get; set; } = "auto";           // auto（有显卡用显卡）| cpu
+    public bool AiBackgroundIndex { get; set; } = true;      // 在后台分析曲库（听感向量、歌词索引）
+    public int AiKaraokeCacheMb { get; set; } = 2048;        // 分离好的伴奏缓存上限
+    public int AiKaraokeVocal { get; set; }                  // K 歌模式保留多少人声（0~100%）
+    public bool AiGpuDetected { get; set; }                  // 上次检测到可用的显卡（决定下载显卡版还是 CPU 版模型）
+    public List<string> AiGpuBlacklist { get; set; } = new(); // 在显卡上让 AI 进程崩溃过的模型文件，之后只用 CPU
 
     // QQ 音乐：登录凭证（整段登录结果）用 DPAPI 加密后保存
     public string QQMusicCredentialEnc { get; set; } = "";
@@ -260,6 +304,7 @@ public class StateService
                     state.Roam ??= new();
                     state.LyricOffsets ??= new();
                     state.LyricSwapTracks ??= new();
+                    state.AiGpuBlacklist ??= new();
                     state.Roam.Stats ??= new();
                     state.Roam.Transitions ??= new();
                     State = state;
@@ -302,6 +347,7 @@ public class StateService
             }
 
             string json;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 json = JsonSerializer.Serialize(State, AppStateJsonContext.Default.AppState);
@@ -330,6 +376,8 @@ public class StateService
                         try { File.Copy(_path, Path.ChangeExtension(_path, ".bak"), true); } catch { }
                     }
                     File.Move(tmp, _path, true);
+                    if (clock.ElapsedMilliseconds >= 50)
+                        CrashReporter.Note($"保存状态：{json.Length / 1024} KB，{clock.ElapsedMilliseconds} ms");
                     return;
                 }
                 catch (Exception ex)

@@ -36,6 +36,7 @@ public sealed class SodaLoginWindow : Window
     private CoreWebView2Environment? _environment;
     private string _html = "";
     private string _lastQr = "";
+    private CoreWebView2WebErrorStatus? _documentError;
     private bool _closed;
     private bool _committing;
 
@@ -99,6 +100,7 @@ public sealed class SodaLoginWindow : Window
             stage = "加载登录页面";
             _web.CoreWebView2.AddWebResourceRequestedFilter(LoginDocument, CoreWebView2WebResourceContext.Document);
             _web.CoreWebView2.WebResourceRequested += ServeDocument;
+            _web.CoreWebView2.NavigationCompleted += LoginDocumentCompleted;
             _web.CoreWebView2.Navigate(LoginDocument);
             await ObserveAsync();
         }
@@ -121,6 +123,12 @@ public sealed class SodaLoginWindow : Window
                 _status.Text = $"汽水登录失败（{stage}）：{reason}";
             }
         }
+    }
+
+    private void LoginDocumentCompleted(CoreWebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
+    {
+        sender.NavigationCompleted -= LoginDocumentCompleted;
+        if (!args.IsSuccess) _documentError = args.WebErrorStatus;
     }
 
     private async void ServeDocument(CoreWebView2 sender, CoreWebView2WebResourceRequestedEventArgs args)
@@ -195,22 +203,59 @@ public sealed class SodaLoginWindow : Window
     private async Task ObserveAsync()
     {
         var expires = DateTime.UtcNow.AddMinutes(6);
+        var pageDeadline = DateTime.UtcNow.AddSeconds(20);
+        bool pageReady = false;
         while (!_closed && DateTime.UtcNow < expires)
         {
             await Task.Delay(500, _cancel.Token);
-            if (_closed || _web.CoreWebView2 == null || !IsLoginDocument(_web.CoreWebView2.Source)) continue;
+            if (_closed) return;
+            if (_documentError is { } error)
+            {
+                ReportPageError($"document={error}", "无法加载汽水登录页面，请关闭窗口后重试。");
+                return;
+            }
+            if (!pageReady && DateTime.UtcNow >= pageDeadline)
+            {
+                ReportPageError("document=not-ready", "汽水登录页面未能启动，请关闭窗口后重试。");
+                return;
+            }
+            if (_web.CoreWebView2 == null || !IsLoginDocument(_web.CoreWebView2.Source)) continue;
             JsonDocument? data = null;
             try
             {
-                var result = await _web.ExecuteScriptAsync("(()=>{if(location.origin!=='https://api.qishui.com'||location.pathname!=='/klang-login')return null;const s=window.klangLoginState;if(!s)return null;return {status:s.status,code:s.code,qr:typeof s.qr==='string'?s.qr.slice(0,8192):'',session:typeof s.session==='string'?s.session.slice(0,65536):''}})()");
+                var result = await _web.ExecuteScriptAsync("(()=>{if(location.origin!=='https://api.qishui.com'||location.pathname!=='/klang-login')return null;const s=window.klangLoginState;if(!s)return null;return {status:s.status,phase:s.phase,code:s.code,qr:typeof s.qr==='string'?s.qr.slice(0,8192):'',session:typeof s.session==='string'?s.session.slice(0,65536):''}})()");
                 if (_closed || result.Length > 100000) continue;
                 data = JsonDocument.Parse(result);
                 var root = data.RootElement;
                 if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("status", out var state)) continue;
                 var status = state.GetString();
+                pageReady = true;
+                var phase = root.TryGetProperty("phase", out var phaseValue) ? phaseValue.GetString() : null;
+                if (status == "error")
+                {
+                    var code = root.TryGetProperty("code", out var codeValue) ? codeValue.GetString() : null;
+                    var reason = (phase, code) switch
+                    {
+                        ("sdk-download", _) => ("sdk-download", "无法加载汽水官方登录组件。请检查网络和 DNS，再关闭窗口重试。"),
+                        ("sdk-init", _) => ("sdk-init", "汽水官方登录组件初始化失败。请检查网络后重试。"),
+                        ("device", _) => ("device", "连接汽水登录服务失败，请查看下方提示。"),
+                        ("qr", _) => ("qr", "无法取得汽水二维码，请查看下方提示。"),
+                        ("scan", "expired") => ("expired", "本次扫码已过期，请关闭窗口后重试。"),
+                        _ => ("login", "本次登录未能完成，请查看下方提示。")
+                    };
+                    ReportPageError("phase=" + reason.Item1, reason.Item2);
+                    return;
+                }
                 _progress.IsIndeterminate = status is "loading" or "complete";
                 _status.Text = status switch { "waiting" => "请用汽水音乐 App 扫码并确认。", "verifying" => "请在下方完成官方安全验证。",
-                    "complete" => "正在校验汽水账号…", "error" => "本次登录未能完成。请查看下方提示，关闭后重试。", _ => "正在连接汽水音乐…" };
+                    "complete" => "正在校验汽水账号…",
+                    _ => phase switch
+                    {
+                        "sdk-download" => "正在加载汽水官方登录组件…",
+                        "sdk-init" => "正在初始化汽水官方登录组件…",
+                        "qr" => "正在请求登录二维码…",
+                        _ => "正在连接汽水登录服务…"
+                    } };
                 if (status == "waiting" && root.TryGetProperty("qr", out var qrValue))
                 {
                     var qr = qrValue.GetString() ?? "";
@@ -254,7 +299,6 @@ public sealed class SodaLoginWindow : Window
                     _progress.IsIndeterminate = false;
                     return;
                 }
-                if (status == "error") return;
             }
             catch (OperationCanceledException) { return; }
             catch
@@ -268,6 +312,13 @@ public sealed class SodaLoginWindow : Window
             finally { data?.Dispose(); }
         }
         if (!_closed) { _progress.IsIndeterminate = false; _status.Text = "本次登录已超时，请关闭窗口后重新登录。"; }
+    }
+
+    private void ReportPageError(string diagnostic, string message)
+    {
+        App.LogError("SodaLoginPage", diagnostic);
+        _status.Text = message;
+        _progress.IsIndeterminate = false;
     }
 
     internal static bool IsLoginDocument(string address) =>

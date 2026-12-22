@@ -9,6 +9,9 @@ on:
         default: false
         required: false
 
+permissions:
+  contents: read
+
 jobs:
   build:
     if: ${{ inputs.build_legacy_qt }}
@@ -70,6 +73,14 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
+      - name: Test Soda playback queues
+        shell: pwsh
+        run: dotnet run --project tests/Soda/Soda.Tests.csproj -c Release
+
+      - name: Test FH6 telemetry and gamepads
+        shell: pwsh
+        run: dotnet run --project tests/Horizon/Horizon.Tests.csproj -c Release
+
       - name: Publish (self-contained, win-x64)
         shell: pwsh
         run: >
@@ -84,7 +95,7 @@ jobs:
       - name: Verify output
         shell: pwsh
         run: |
-          foreach ($f in "Klang.Soda.exe", "Klang.Soda.pri", "Runtime/Soda/Node/node.exe", "Runtime/Soda/Node/LICENSE", "Source/klang-soda-source.zip", "LICENSE", "PRIVACY.md", "THIRD_PARTY_NOTICES.md") {
+          foreach ($f in "Klang.Soda.exe", "Klang.Soda.dll", "Klang.Soda.pri", "Assets/SodaLogin/login.js", "Runtime/Soda/helper.mjs", "Runtime/Soda/Node/node.exe", "Runtime/Soda/Node/LICENSE", "Source/klang-soda-source.zip", "LICENSE", "PRIVACY.md", "THIRD_PARTY_NOTICES.md") {
             if (-not (Test-Path "publish/KlangSoda/$f")) { throw "$f was not produced" }
           }
           Get-Item publish/KlangSoda/Klang.Soda.exe | Select-Object Name, Length
@@ -101,7 +112,8 @@ jobs:
           choco install innosetup -y --no-progress
           $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe", "$env:ProgramFiles\Inno Setup 7\ISCC.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
           if (-not $iscc) { throw "ISCC.exe not found" }
-          & $iscc "/DAppVersion=$ver" "/DSourceDir=..\publish\KlangSoda" installer/Klang.iss
+          $num = ($ver -split '-')[0]   # 测试版 2.8.4-beta.1 → 文件版本 2.8.4
+          & $iscc "/DAppVersion=$ver" "/DAppVersionNum=$num" "/DSourceDir=..\publish\KlangSoda" installer/Klang.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
           Get-ChildItem dist-installer | Select-Object Name, Length
 

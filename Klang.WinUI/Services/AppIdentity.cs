@@ -4,7 +4,15 @@ namespace Klang_WinUI.Services;
 internal static class AppIdentity
 {
     public const string Name = "Klang Soda";
+#if HORIZON_PREVIEW
+    public const string DataDirectoryName = "KlangSoda-FH6-Preview";
+#else
     public const string DataDirectoryName = "KlangSoda";
+#endif
+#if HORIZON_PREVIEW
+    public const string ApplicationId = "Bigcheese233.KlangSoda.HorizonPreview";
+#else
     public const string ApplicationId = "Bigcheese233.KlangSoda";
+#endif
     public const string Repository = "Bigcheese233/klang-soda";
 }

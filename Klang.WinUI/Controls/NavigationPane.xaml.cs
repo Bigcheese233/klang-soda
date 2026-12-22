@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
@@ -71,18 +71,21 @@ public sealed class TrackListTemplateSelector : DataTemplateSelector
 public sealed partial class NavigationPane : UserControl
 {
     /// <summary>当前列表中显示的曲目（按显示顺序，不含分组标题）。</summary>
-    public ObservableCollection<TrackItem> DisplayTracks { get; } = new();
+    public BulkObservableCollection<TrackItem> DisplayTracks { get; } = new();
 
     /// <summary>实际驱动 ListView 的项（曲目 + 分组标题）。</summary>
-    private readonly ObservableCollection<object> _listItems = new();
+    private readonly BulkObservableCollection<object> _listItems = new();
     private readonly ObservableCollection<PlaylistEntry> _playlistEntries = new();
     private readonly ObservableCollection<AlbumEntry> _albumEntries = new();
 
     /// <summary>播放队列：用户点播时锁定为当时列表的快照，上一首/下一首在其中循环。</summary>
     public List<TrackItem> Queue { get; private set; } = new();
 
-    /// <summary>External source owns this mutable queue, including subsequent feed batches.</summary>
-    public void SetExternalQueue(List<TrackItem> tracks) => Queue = tracks;
+    /// <summary>云端面板里点了“私人 FM”。</summary>
+    public event EventHandler<Services.Cloud.ICloudSource>? FmRequested;
+
+    /// <summary>直接换掉播放队列（私人 FM 用）。</summary>
+    public void ReplaceQueue(List<TrackItem> list) => Queue = list;
 
     /// <summary>以给定曲目作为播放队列，从第一首开始播放（画廊点专辑时使用）。</summary>
     public void PlayQueue(List<TrackItem> list)
@@ -111,12 +114,23 @@ public sealed partial class NavigationPane : UserControl
     private TrackItem? _currentTrack;
 
     public event EventHandler<TrackItem>? TrackSelected;
+    /// <summary>右键“从高潮开始播放”（队列已经换成当前列表）。</summary>
+    public event EventHandler<TrackItem>? PlayFromHighlightRequested;
     public event EventHandler<TrackItem>? TrackRemoved;
     public event EventHandler<TrackItem>? FavoriteToggled;
     public event EventHandler? ViewStateChanged;
 
     public string SortMode => _currentSort;
     public string GroupMode => _groupMode;
+    public string PlaylistSortMode => _playlistSort;
+
+    // 自建歌单有自己的排序方式，和曲库分开：曲库按歌名排，打开歌单仍然是自己排好的顺序。
+    // default = 自定义顺序（可以拖动、Alt+↑/↓、右键移到最前 / 最后）；歌单里不分组。
+    private string _playlistSort = "default";
+    private bool _canReorder;   // 当前列表能不能调整顺序
+    private bool InCustomPlaylist => _currentTab == "playlists" && _openPlaylist != null && !_openIsSmart;
+    private string EffectiveSort => InCustomPlaylist ? _playlistSort : _currentSort;
+    private string EffectiveGroup => InCustomPlaylist ? "none" : _groupMode;
 
     private static readonly Dictionary<string, string> SortLabels = new()
     {
@@ -134,6 +148,7 @@ public sealed partial class NavigationPane : UserControl
         InitializeComponent();
         TracksListView.ItemsSource = _listItems;
         TracksListView.ContainerContentChanging += TracksListView_ContainerContentChanging;
+        _listItems.CollectionChanged += OnListItemsChanged;
         PlaylistsListView.ItemsSource = _playlistEntries;
         AlbumsGridView.ItemsSource = _albumEntries;
         UpdateEmptyState();
@@ -154,8 +169,19 @@ public sealed partial class NavigationPane : UserControl
             Queue = list;
             TrackSelected?.Invoke(this, track);
         };
+        CloudView.FmRequested += src => FmRequested?.Invoke(this, src);
         CloudView.CoverReady += t => CloudCoverReady?.Invoke(this, t);
         CloudView.MvRequested += t => MvRequested?.Invoke(this, t);
+        CloudView.SaveRequested += SaveCloudTrack;
+    }
+
+    /// <summary>云端歌曲保存到曲库：下载完整文件、写标签封面歌词、加进曲库，进度显示在云端面板底部。</summary>
+    private async void SaveCloudTrack(TrackItem cloud)
+    {
+        CloudView.ShowToast(L.F("正在下载《{0}》…", cloud.Title), 0);
+        var r = await Services.Cloud.CloudSaveService.SaveAsync(cloud, msg => DispatcherQueue.SafeEnqueue(() => CloudView.ShowToast(msg, 0)));
+        CloudView.ShowToast(r.Message, r.Ok ? 4000 : 6000);
+        if (r.Ok && !r.AlreadyThere) RefreshView();
     }
 
     /// <summary>云端曲目的封面缓存完成。</summary>
@@ -192,24 +218,42 @@ public sealed partial class NavigationPane : UserControl
     #region 初始化 / 持久化
 
     /// <summary>应用保存的排序 / 分组方式（在加载曲目前调用）。</summary>
-    public void ApplyViewState(string sortMode, string groupMode)
+    public void ApplyViewState(string sortMode, string groupMode, string playlistSort = "default")
     {
         _currentSort = SortLabels.ContainsKey(sortMode) ? sortMode : "default";
         _groupMode = GroupLabels.ContainsKey(groupMode) ? groupMode : "none";
+        _playlistSort = SortLabels.ContainsKey(playlistSort) ? playlistSort : "default";
         SyncViewMenu();
     }
 
-    /// <summary>让“排序 / 分组”菜单里的单选标记与当前状态一致。</summary>
+    /// <summary>让“排序 / 分组”菜单里的单选标记与当前状态一致（打开自建歌单时显示歌单自己的排序）。</summary>
     private void SyncViewMenu()
     {
+        bool pl = InCustomPlaylist;
         foreach (var sub in ViewOptionsFlyout.Items.OfType<MenuFlyoutSubItem>())
         {
             foreach (var radio in sub.Items.OfType<RadioMenuFlyoutItem>())
             {
-                string cur = radio.GroupName == "LibSort" ? _currentSort : _groupMode;
+                if (radio.GroupName == "LibQuality") continue;
+                bool isSort = radio.GroupName == "LibSort";
+                string cur = isSort ? EffectiveSort : EffectiveGroup;
                 radio.IsChecked = (string?)radio.Tag == cur;
+                if (isSort && (string?)radio.Tag == "default") radio.Text = pl ? L.T("自定义顺序") : L.T("默认顺序");
             }
         }
+        GroupSubItem.IsEnabled = !pl;   // 歌单里不分组
+        SaveOrderSep.Visibility = SaveOrderItem.Visibility = pl && _playlistSort != "default" ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>“把当前顺序设为自定义顺序”：歌单按歌名等排好后，把这个顺序保存下来，再切回自定义顺序继续手动调。</summary>
+    private void SaveOrderItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (!InCustomPlaylist) return;
+        LibraryService.Instance.SetPlaylistOrder(_openPlaylist!, DisplayTracks.ToList());
+        _playlistSort = "default";
+        SyncViewMenu();
+        RefreshView();
+        ViewStateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>从曲库服务重新载入列表（启动恢复 / 添加 / 移除之后）。</summary>
@@ -347,16 +391,28 @@ public sealed partial class NavigationPane : UserControl
 
     #region 搜索 / 排序 / 分组
 
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _searchTimer;
+
+    /// <summary>搜索框打字：停手 150 毫秒再刷新列表，连续打字时不会每个字都重建一次。</summary>
     private void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
     {
-        RefreshView();
+        if (_searchTimer == null)
+        {
+            _searchTimer = DispatcherQueue.CreateTimer();
+            _searchTimer.IsRepeating = false;
+            _searchTimer.Interval = TimeSpan.FromMilliseconds(150);
+            _searchTimer.Tick += (s, e) => RefreshView(queryOnly: true);
+        }
+        _searchTimer.Stop();
+        _searchTimer.Start();
     }
 
     private void SortItem_Click(object sender, RoutedEventArgs e)
     {
         if (sender is MenuFlyoutItem item && item.Tag is string sortKey)
         {
-            _currentSort = sortKey;
+            if (InCustomPlaylist) _playlistSort = sortKey;
+            else _currentSort = sortKey;
             SyncViewMenu();
             RefreshView();
             ViewStateChanged?.Invoke(this, EventArgs.Empty);
@@ -378,8 +434,34 @@ public sealed partial class NavigationPane : UserControl
 
     #region 视图刷新
 
+    private ScrollViewer? _listScroll;
+
+    /// <summary>歌曲列表里的 ScrollViewer（模板加载后才有）。</summary>
+    private ScrollViewer? ListScrollViewer()
+    {
+        if (_listScroll != null) return _listScroll;
+        static ScrollViewer? Find(DependencyObject d)
+        {
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(d); i++)
+            {
+                var c = VisualTreeHelper.GetChild(d, i);
+                if (c is ScrollViewer sv) return sv;
+                if (Find(c) is { } r) return r;
+            }
+            return null;
+        }
+        return _listScroll = Find(TracksListView);
+    }
+
+    // 搜索前的列表缓存（见 RefreshView 里的说明）
+    private List<TrackItem>? _presearch;
+    private string? _presearchKey;
+
     /// <summary>根据当前标签 / 歌单 / 搜索 / 排序 / 分组重建列表。</summary>
-    public void RefreshView()
+    /// <param name="queryOnly">只改了搜索词（搜索框打字）：复用上次筛选、排好序的结果</param>
+    public void RefreshView() => RefreshView(false);
+
+    private void RefreshView(bool queryOnly)
     {
         bool inPlaylistList = _currentTab == "playlists" && _openPlaylist == null;
         bool inNetease = _currentTab == "netease";
@@ -404,6 +486,7 @@ public sealed partial class NavigationPane : UserControl
         AlbumsGridView.Visibility = inAlbumList ? Visibility.Visible : Visibility.Collapsed;
         TracksListView.Visibility = (inPlaylistList || inAlbumList || inNetease) ? Visibility.Collapsed : Visibility.Visible;
         AddFolderBtn.Visibility = inNetease ? Visibility.Collapsed : Visibility.Visible;
+        ViewOptionsBtn.Visibility = inNetease ? Visibility.Collapsed : Visibility.Visible;   // 排序 / 筛选只对本地曲库有用
 
         var lib = LibraryService.Instance;
 
@@ -472,83 +555,100 @@ public sealed partial class NavigationPane : UserControl
             return;
         }
 
-        IEnumerable<TrackItem> source;
-        if (inPlaylistOpen)
-        {
-            var smart = _openIsSmart ? lib.FindSmart(_openPlaylist!) : null;
-            source = smart != null ? lib.GetSmartTracks(smart) : lib.GetPlaylistTracks(_openPlaylist!);
-        }
-        else if (inAlbumOpen)
-        {
-            source = lib.Tracks.Where(t => t.Album == _openAlbum);
-        }
-        else source = lib.Tracks;
+        var refreshClock = System.Diagnostics.Stopwatch.StartNew();
+        string sortMode = EffectiveSort, groupMode = EffectiveGroup;
 
-        if (_currentTab == "fav")
+        // 搜索之前的列表（分页 / 歌单 / 筛选 / 排序都处理好）。只改了搜索词时直接复用上次的结果，
+        // 不用每打一个字就把整个曲库重新筛一遍、排一遍序（上万首时排序本身就要几十毫秒）
+        List<TrackItem> presearch;
+        string cacheKey = $"{_currentTab}|{_openPlaylist}|{_openIsSmart}|{_openAlbum}|{sortMode}";
+        if (queryOnly && _presearch != null && _presearchKey == cacheKey)
         {
-            source = source.Where(t => t.IsFavorite);
+            presearch = _presearch;
+        }
+        else
+        {
+            IEnumerable<TrackItem> source;
+            if (inPlaylistOpen)
+            {
+                var smart = _openIsSmart ? lib.FindSmart(_openPlaylist!) : null;
+                source = smart != null ? lib.GetSmartTracks(smart) : lib.GetPlaylistTracks(_openPlaylist!);
+            }
+            else if (inAlbumOpen)
+            {
+                source = lib.Tracks.Where(t => t.Album == _openAlbum);
+            }
+            else source = lib.Tracks;
+
+            if (_currentTab == "fav")
+            {
+                source = source.Where(t => t.IsFavorite);
+            }
+
+            if (FilterActive)
+            {
+                source = source.Where(t =>
+                    (_qualityFilter == 0
+                        || (_qualityFilter == -1 && t.QualityTier == 0)
+                        || (_qualityFilter > 0 && t.QualityTier >= _qualityFilter))
+                    && (!_fNoCover || MetadataService.NeedsCover(t))
+                    && (!_fNoAlbum || t.Album == "未知专辑" || t.Artist == "未知歌手")
+                    && (!_fNoLyrics || (!t.IsOnline && !File.Exists(Path.ChangeExtension(t.FilePath, ".lrc")) && !LrclibService.HasCache(t.Id) && !LyricsService.HasChosen(t.Id)))
+                    && (!_fMissingFile || t.IsMissing)
+                    && (!_fFake || t.IsSuspectFake));
+            }
+
+            // 歌单内默认保持歌单自己的顺序；其余按曲库顺序
+            bool playlistOrder = inPlaylistOpen;
+            IEnumerable<TrackItem> sortedAll = sortMode switch
+            {
+                "title" => source.OrderBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase),
+                "artist" => source.OrderBy(t => t.Artist, StringComparer.CurrentCultureIgnoreCase),
+                "album" => source.OrderBy(t => t.Album, StringComparer.CurrentCultureIgnoreCase),
+                "duration" => source.OrderByDescending(t => t.Duration),
+                "added" => source.OrderByDescending(t => t.AddedTimestamp),
+                "played" => source.OrderByDescending(t => t.LastPlayedTimestamp),
+                "plays" => source.OrderByDescending(t => t.PlayCount),
+                _ => playlistOrder ? source : source.OrderBy(t => t.Index)
+            };
+            presearch = sortedAll.ToList();
+            _presearch = presearch;
+            _presearchKey = cacheKey;
         }
 
-        if (FilterActive)
-        {
-            source = source.Where(t =>
-                (_qualityFilter == 0
-                    || (_qualityFilter == -1 && t.QualityTier == 0)
-                    || (_qualityFilter > 0 && t.QualityTier >= _qualityFilter))
-                && (!_fNoCover || MetadataService.NeedsCover(t))
-                && (!_fNoAlbum || t.Album == "未知专辑" || t.Artist == "未知歌手")
-                && (!_fNoLyrics || (!t.IsOnline && !File.Exists(Path.ChangeExtension(t.FilePath, ".lrc")) && !LrclibService.HasCache(t.Id) && !LyricsService.HasChosen(t.Id)))
-                && (!_fMissingFile || t.IsMissing)
-                && (!_fFake || t.IsSuspectFake));
-        }
-
+        // 搜索：按字符比较、忽略大小写（比按区域文化比较快得多，中日文结果一样）
         var query = SearchBox.Text.Trim();
-        if (query.Length > 0)
-        {
-            source = source.Where(t =>
-                t.Title.Contains(query, StringComparison.CurrentCultureIgnoreCase) ||
-                t.Artist.Contains(query, StringComparison.CurrentCultureIgnoreCase) ||
-                t.Album.Contains(query, StringComparison.CurrentCultureIgnoreCase));
-        }
+        IEnumerable<TrackItem> sorted = query.Length == 0 ? presearch : presearch.Where(t =>
+            t.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            t.Artist.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            t.Album.Contains(query, StringComparison.OrdinalIgnoreCase));
 
-        // 歌单内默认保持添加顺序；其余按曲库顺序
-        bool playlistOrder = inPlaylistOpen;
-        IEnumerable<TrackItem> sorted = _currentSort switch
-        {
-            "title" => source.OrderBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase),
-            "artist" => source.OrderBy(t => t.Artist, StringComparer.CurrentCultureIgnoreCase),
-            "album" => source.OrderBy(t => t.Album, StringComparer.CurrentCultureIgnoreCase),
-            "duration" => source.OrderByDescending(t => t.Duration),
-            "added" => source.OrderByDescending(t => t.AddedTimestamp),
-            "played" => source.OrderByDescending(t => t.LastPlayedTimestamp),
-            "plays" => source.OrderByDescending(t => t.PlayCount),
-            _ => playlistOrder ? source : source.OrderBy(t => t.Index)
-        };
-
-        // 只有“自己建的歌单 + 默认顺序 + 没搜索 / 筛选 / 分组”时允许拖拽调整顺序
-        bool canReorder = inPlaylistOpen && !_openIsSmart && _currentSort == "default" && _groupMode == "none"
-            && query.Length == 0 && !FilterActive;
+        // 只有“自己建的歌单 + 自定义顺序 + 没搜索 / 筛选”时允许调整顺序（歌单里不分组）
+        bool canReorder = InCustomPlaylist && sortMode == "default" && query.Length == 0 && !FilterActive;
+        _canReorder = canReorder;
         TracksListView.CanReorderItems = canReorder && !_multiSelect;
         TracksListView.AllowDrop = canReorder && !_multiSelect;
+        SyncViewMenu();
+        UpdatePlaylistHint(query.Length > 0 || FilterActive, sortMode);
 
         var ordered = sorted.ToList();
         var items = new List<object>();
         var tracksInOrder = new List<TrackItem>();
 
-        if (_groupMode == "none")
+        if (groupMode == "none")
         {
             items.AddRange(ordered);
             tracksInOrder.AddRange(ordered);
         }
         else
         {
-            Func<TrackItem, string> keyOf = _groupMode switch
+            Func<TrackItem, string> keyOf = groupMode switch
             {
                 "artist" => t => t.Artist,
                 "album" => t => t.Album,
                 _ => t => t.FolderName
             };
-            Func<string, string> titleOf = _groupMode == "folder"
+            Func<string, string> titleOf = groupMode == "folder"
                 ? k => { var n = Path.GetFileName(k.TrimEnd('\\', '/')); return string.IsNullOrEmpty(n) ? k : n; }
                 : k => k;
 
@@ -561,10 +661,19 @@ public sealed partial class NavigationPane : UserControl
             }
         }
 
-        DisplayTracks.Clear();
-        foreach (var t in tracksInOrder) DisplayTracks.Add(t);
-        _listItems.Clear();
-        foreach (var it in items) _listItems.Add(it);
+        // 一次性替换（只发一次 Reset 通知），不要 Clear 再逐个 Add
+        DisplayTracks.ReplaceAll(tracksInOrder);
+        _rebuilding = true;
+        try
+        {
+            _listItems.ReplaceAll(items);
+        }
+        finally { _rebuilding = false; }
+        // 整体替换后列表会尽量停在原来那首歌附近；以前是先清空再加，总是回到顶部，保持原来的行为。
+        // 要等列表按新内容排好版再滚，不然排版时又被拉回原来那首
+        ListScrollViewer()?.ChangeView(null, 0, null, true);
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+            () => ListScrollViewer()?.ChangeView(null, 0, null, true));
 
         UpdateEmptyState();
 
@@ -572,6 +681,34 @@ public sealed partial class NavigationPane : UserControl
         {
             TracksListView.SelectedItem = _currentTrack;
         }
+        // 慢的时候在操作记录里留一行，方便查卡顿
+        if (refreshClock.ElapsedMilliseconds >= 30)
+            CrashReporter.Note($"列表刷新：{_listItems.Count} 项，{refreshClock.ElapsedMilliseconds} ms");
+    }
+
+    /// <summary>歌单标题下的一行提示：现在能不能调整顺序，不能的话为什么。</summary>
+    private void UpdatePlaylistHint(bool searching, string sortMode)
+    {
+        string text = "", tip = "";
+        if (InCustomPlaylist)
+        {
+            if (_canReorder)
+            {
+                text = L.T("拖动歌曲或按 Alt+↑/↓ 调整顺序");
+            }
+            else if (searching)
+            {
+                text = L.T("搜索或筛选时不能调整顺序");
+            }
+            else
+            {
+                text = L.F("{0} · 不能拖动", SortLabels.TryGetValue(sortMode, out var label) ? label : sortMode);
+                tip = L.T("在“整理 → 排序”里选“自定义顺序”就可以拖动；也可以选“把当前顺序设为自定义顺序”保留现在的排列。");
+            }
+        }
+        PlaylistHintText.Text = text;
+        PlaylistHintText.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ToolTipService.SetToolTip(PlaylistHintText, tip.Length > 0 ? tip : null);
     }
 
     private void UpdateEmptyState()
@@ -911,6 +1048,7 @@ public sealed partial class NavigationPane : UserControl
                 ExitMultiSelect();
             };
             flyout.Items.Add(rm);
+            AddMoveItems(flyout, tracks, true);
         }
 
         flyout.Items.Add(new MenuFlyoutSeparator());
@@ -1043,6 +1181,19 @@ public sealed partial class NavigationPane : UserControl
         playNext.Click += (s, e) => PlayNextInQueue(track);
         flyout.Items.Add(playNext);
 
+        // AI：从高潮开始放（装了“听感分析”时才有）
+        if (Services.Ai.AiService.Instance.Ready(Services.Ai.AiCatalog.Clap) && !track.IsCueTrack)
+        {
+            var fromHl = new MenuFlyoutItem { Text = L.T("从高潮开始播放"), Icon = new FontIcon { Glyph = "" } };
+            fromHl.IsEnabled = !track.IsMissing;
+            fromHl.Click += (s, e) =>
+            {
+                Queue = DisplayTracks.ToList();
+                PlayFromHighlightRequested?.Invoke(this, track);
+            };
+            flyout.Items.Add(fromHl);
+        }
+
         var similar = new MenuFlyoutItem { Text = L.T("播放相似歌曲"), Icon = new FontIcon { Glyph = "" } };
         similar.IsEnabled = !track.IsMissing && track.AudioFeat != null;
         ToolTipService.SetToolTip(similar, track.AudioFeat != null ? L.T("从当前歌曲开始，依次播放声学特征最接近的歌曲") : L.T("该歌曲尚未完成声学分析"));
@@ -1078,6 +1229,7 @@ public sealed partial class NavigationPane : UserControl
                 RefreshView();
             };
             flyout.Items.Add(rm);
+            AddMoveItems(flyout, new List<TrackItem> { track }, false);
         }
 
         flyout.Items.Add(new MenuFlyoutSeparator());
@@ -1228,7 +1380,8 @@ public sealed partial class NavigationPane : UserControl
         RefreshView();
     }
 
-    private async void AcousticMap_Click(object sender, RoutedEventArgs e)
+    /// <summary>打开声学地图（入口在左侧图标栏的“发现”菜单里）。</summary>
+    public async void ShowAcousticMap()
     {
         await Dialogs.AcousticMapDialog.ShowAsync(XamlRoot, LibraryService.Instance.Tracks, (picked, near) =>
         {
@@ -1248,21 +1401,6 @@ public sealed partial class NavigationPane : UserControl
         list.AddRange(near);
         Queue = list;
         TrackSelected?.Invoke(this, track);
-    }
-
-    private async void ResetRoam_Click(object sender, RoutedEventArgs e)
-    {
-        var dlg = new ContentDialog
-        {
-            Style = Application.Current.Resources["DefaultContentDialogStyle"] as Style,
-            RequestedTheme = ThemeService.Current,
-            XamlRoot = XamlRoot,
-            Title = L.T("重置漫游学习数据"),
-            Content = L.F("漫游已累计 {0} 条收听记录。\n重置仅清除学习数据，不影响曲库和播放统计。", RoamingService.Instance.Samples),
-            PrimaryButtonText = L.T("重置"),
-            CloseButtonText = L.T("取消")
-        };
-        if (await dlg.ShowAsync() == ContentDialogResult.Primary) RoamingService.Instance.Reset();
     }
 
     private async void RescanNow_Click(object sender, RoutedEventArgs e)
@@ -1395,13 +1533,81 @@ public sealed partial class NavigationPane : UserControl
 
     #region 拖拽排序 / 歌单 M3U / 智能歌单
 
+    /// <summary>自建歌单的右键菜单：移到最前 / 最后（只在能调整顺序时出现）。</summary>
+    private void AddMoveItems(MenuFlyout flyout, List<TrackItem> tracks, bool batch)
+    {
+        // 多选模式下列表本身不能拖，但顺序是自定义顺序时一样可以移动
+        bool sortable = InCustomPlaylist && _playlistSort == "default" && SearchBox.Text.Trim().Length == 0 && !FilterActive;
+        if (!sortable || tracks.Count == 0) return;
+        var name = _openPlaylist!;
+        var top = new MenuFlyoutItem { Text = batch ? L.F("移到最前（{0} 首）", tracks.Count) : L.T("移到最前"), Icon = new FontIcon { Glyph = "" } };
+        top.Click += (s, e) => MoveToEdge(name, tracks, true, batch);
+        var bottom = new MenuFlyoutItem { Text = batch ? L.F("移到最后（{0} 首）", tracks.Count) : L.T("移到最后"), Icon = new FontIcon { Glyph = "" } };
+        bottom.Click += (s, e) => MoveToEdge(name, tracks, false, batch);
+        flyout.Items.Add(top);
+        flyout.Items.Add(bottom);
+    }
+
+    private void MoveToEdge(string name, List<TrackItem> tracks, bool toTop, bool batch)
+    {
+        LibraryService.Instance.MoveToPlaylistEdge(name, tracks, toTop);
+        if (batch) ExitMultiSelect();
+        else RefreshView();
+        TracksListView.ScrollIntoView(tracks[0]);
+    }
+
+    /// <summary>Alt+↑ / Alt+↓：把当前这首在歌单里往前 / 往后挪一位。</summary>
+    private void TracksListView_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key is not (Windows.System.VirtualKey.Up or Windows.System.VirtualKey.Down)) return;
+        if (!IsKeyDown(Windows.System.VirtualKey.Menu) || !_canReorder || _multiSelect) return;
+        // 优先取有键盘焦点的那一行，没有就取选中的
+        var track = (FocusManager.GetFocusedElement(XamlRoot) as ListViewItem)?.Content as TrackItem
+                    ?? TracksListView.SelectedItem as TrackItem;
+        if (track == null) return;
+        e.Handled = true;
+        if (!LibraryService.Instance.ShiftInPlaylist(_openPlaylist!, track, e.Key == Windows.System.VirtualKey.Up ? -1 : 1)) return;
+        RefreshView();
+        TracksListView.ScrollIntoView(track);
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+            () => (TracksListView.ContainerFromItem(track) as ListViewItem)?.Focus(FocusState.Keyboard));
+    }
+
+    private bool _rebuilding, _orderSaveQueued;
+
+    /// <summary>
+    /// 拖动排序：ListView 自己在 ItemsSource 里把项挪过去（先删后插）。以前在 DragItemsCompleted 里读顺序，
+    /// 那时项还没挪好，存进去的是旧顺序——界面看着变了，重新打开歌单又变回去（issue #30）。
+    /// 现在等集合真的变了，再在下一轮把新顺序存下来。
+    /// </summary>
+    private void OnListItemsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        if (_rebuilding || !_canReorder || !InCustomPlaylist) return;
+        if (e.Action is not (System.Collections.Specialized.NotifyCollectionChangedAction.Add
+            or System.Collections.Specialized.NotifyCollectionChangedAction.Move)) return;
+        QueueOrderSave();
+    }
+
     private void TracksListView_DragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
     {
-        if (_currentTab != "playlists" || _openPlaylist == null || _openIsSmart) return;
-        var ordered = _listItems.OfType<TrackItem>().ToList();
-        LibraryService.Instance.SetPlaylistOrder(_openPlaylist, ordered);
-        DisplayTracks.Clear();
-        foreach (var t in ordered) DisplayTracks.Add(t);
+        if (InCustomPlaylist && _canReorder) QueueOrderSave();
+    }
+
+    private void QueueOrderSave()
+    {
+        if (_orderSaveQueued) return;
+        _orderSaveQueued = true;
+        var name = _openPlaylist!;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            _orderSaveQueued = false;
+            _presearch = null;   // 顺序变了，搜索用的缓存作废
+            if (_openPlaylist != name || !InCustomPlaylist) return;
+            var ordered = _listItems.OfType<TrackItem>().ToList();
+            LibraryService.Instance.SetPlaylistOrder(name, ordered);
+            DisplayTracks.Clear();
+            foreach (var t in ordered) DisplayTracks.Add(t);
+        });
     }
 
     private async void NewSmartPlaylistBtn_Click(object sender, RoutedEventArgs e)

@@ -30,9 +30,21 @@ venv.bak/
 
 # User data & cache
 Data/
+# Legacy source folders are also named "data" on case-insensitive filesystems.
+!/qt6_player/data/
+!/src/data/
+.fh6-test-data/
 Klang.WinUI/Runtime/Soda/Node/
 **/session.bin
+**/device.json
+**/metasecml.dll
+**/device.node
+**/bdms.node
 **/login-temp-*/
+listening.jsonl
+library.json
+library.bak
+running.lock
 player_state.json
 player_state.bak
 player_state.corrupt

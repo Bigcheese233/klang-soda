@@ -38,8 +38,9 @@ foreach ($symbol in Get-ChildItem -LiteralPath $publishRoot -Recurse -File -Filt
     Remove-Item -LiteralPath $symbol.FullName
 }
 $privateFiles = @(Get-ChildItem -LiteralPath $publishRoot -Recurse -File | Where-Object {
-    $_.Name -match '^(session\.bin|device\.json|player_state\.(json|bak)|running\.lock|metasecml\.dll)$' -or
-    $_.Extension -in '.node','.log' -or $_.FullName -match '[\\/]login-temp-[^\\/]+'
+    $_.Name -match '^(session\.bin|device\.json|player_state\.(json|corrupt)|library\.json|listening\.jsonl|running\.lock|metasecml\.dll)$' -or
+    $_.Extension -in '.node','.log','.bak' -or
+    $_.FullName.Substring($publishRoot.Length) -match '[\\/](Data|login-temp-[^\\/]+)[\\/]'
 })
 if ($privateFiles.Count) { throw 'Unexpected user data, logs or official Soda components in publish payload.' }
 Write-Host 'Prepared Klang Soda payload; account/native-component exclusion checks passed.'

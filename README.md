@@ -8,24 +8,27 @@
   ![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-blue)
 </div>
 
+[下载与历史版本](https://github.com/Bigcheese233/klang-soda/releases) · [更新记录](RELEASE_NOTES.md) · [地平线 6 联动](docs/FH6.md) · [运行与排查](docs/RUNTIME.md)
+
 Klang Soda 将本地曲库、网易云、QQ 音乐和汽水音乐放在同一个桌面播放器里。你可以在主窗口浏览音乐、看封面和歌词，也可以把播放控制留在任务栏，工作时随手暂停、切歌。
 
-项目由 **Bigcheese233** 维护，主版本使用 WinUI 3。当前开发候选版本为 **2.8.0.1**，尚未发布正式安装包。版本变化和验证情况见 [版本记录](RELEASE_NOTES.md)。
+**Klang Soda 2.8.4.3** 由 Bigcheese233 独立维护，基于 [Klang 2.8.4](https://github.com/gwj0323/klang/tree/4ac3086) 的 WinUI 3 版本。本次更新修复了汽水续播队列恢复、加载时暂停和多手柄切歌问题。安装包和便携包的可用版本以 Releases 页面为准。
 
 ## 功能一览
 
 | 功能 | 可以做什么 |
 | --- | --- |
 | 本地曲库 | 添加音乐文件夹，按歌曲、专辑、喜欢和歌单浏览，查看标签与封面 |
-| 网易云音乐 | 登录账号，使用每日推荐和我喜欢的音乐，与本地音乐共用播放器 |
+| 网易云音乐 | 每日推荐、我喜欢的音乐、私人 FM、热评 |
 | QQ 音乐 | 通过 QQ / 微信扫码登录，浏览歌单、雷达推荐与在线搜索 |
 | 网易云 MV 与动态封面 | 支持曲目 MV、画质与全屏控制，以及可选的静音动态封面 |
 | 汽水音乐 | 扫码登录，收听推荐、我喜欢的音乐和八个模式 |
+| 地平线 6 联动 | 跟随驾驶状态调整音量、显示歌曲提示，用任意一个已连接的 XInput 手柄切歌。默认关闭 |
 | 任务栏播放条 | 在任务栏空白区域显示封面、曲目信息、歌词及播放控制，支持左右停靠和紧凑布局 |
 | 歌词与界面 | 同步歌词、桌面歌词、迷你播放器、封面与频谱显示 |
 | 音频设置 | 均衡器、音效、耳机校准、播放倍速与独占输出 |
 
-本版同步 Klang 2.8.0，包含双语歌词原文/译文交换、歌词帧率设置、曲库多选、自定义封面、托盘及任务栏稳定性改进。同步记录见 [上游说明](docs/UPSTREAM.md)。
+可选的本地 AI 功能默认关闭，所需模型可在设置中下载。上游版本和本项目独立维护的功能见 [同步记录](docs/UPSTREAM.md)。
 
 ## 汽水音乐
 
@@ -53,13 +56,13 @@ Klang Soda 将本地曲库、网易云、QQ 音乐和汽水音乐放在同一个
 
 ## 运行与开始使用
 
-当前以源码开发版本为主。正式安装包发布后会放在 [Releases](https://github.com/Bigcheese233/klang-soda/releases)，请以该页面实际发布的文件为准。
+安装版和便携版均使用 `Klang.Soda.exe`。使用便携版时，先完整解压，再从解压目录启动。两种方式默认共用同一份 Klang Soda 资料。
 
 | 环境 | 要求 |
 | --- | --- |
 | 系统 | Windows 10 1809 或更新版本，x64 |
 | 程序运行时 | 正式自包含包会附带 .NET 10 与 Windows App SDK，无需安装 .NET SDK |
-| 汽水组件 | 使用汽水功能需在本机安装 **官方汽水音乐 3.7.0** |
+| 汽水组件 | 使用汽水功能需在本机安装 **官方汽水音乐 3.7.0 或 3.9.0** |
 | 登录窗口 | 本机需有可用的 **WebView2 Runtime** |
 | Node.js | 发布准备脚本会随包附带官方 Node.js 24.22.1；源码开发需自行准备 |
 
@@ -98,19 +101,29 @@ dotnet run --project Klang.WinUI/Klang.WinUI.csproj -c Debug -p:Platform=x64
 
 主程序为 `Klang.Soda.exe`，源码入口位于 `Klang.WinUI/`。也可通过 `KLANG_SODA_NODE_EXE` 指定开发使用的 Node 可执行文件。
 
+### 运行回归测试
+
+两套测试均可在 .NET 10 SDK 下运行，无需音乐账号、游戏或实体手柄。FH6 测试会临时使用本机 UDP 回环端口。
+
+```powershell
+dotnet run --project tests/Soda/Soda.Tests.csproj -c Release
+dotnet run --project tests/Horizon/Horizon.Tests.csproj -c Release
+```
+
 <details>
 <summary>构建绿色版与安装程序</summary>
 
 ```powershell
 dotnet publish Klang.WinUI/Klang.WinUI.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -o publish/KlangSoda
-./installer/PreparePublish.ps1 -PublishDirectory ./publish/KlangSoda
+# 本地源码 ZIP 或未提交的工作目录使用此命令。正式打包时请在已提交的干净仓库中去掉 -SkipSourceArchive。
+./installer/PreparePublish.ps1 -PublishDirectory ./publish/KlangSoda -SkipSourceArchive
 # 需要 Inno Setup；SourceDir 相对 installer/Klang.iss 所在目录解析。
-ISCC.exe /DAppVersion=2.8.0.1 /DSourceDir=..\publish\KlangSoda installer/Klang.iss
+ISCC.exe /DAppVersion=2.8.4.3 /DSourceDir=..\publish\KlangSoda installer/Klang.iss
 ```
 
 发布准备脚本会校验并附带 Node、许可证、说明及匹配的完整源码 ZIP，要求工作区干净且已提交。仅做本地构建检查时可传 `-SkipSourceArchive`，该模式不生成供正式分发使用的匹配源码归档。
 
-GitHub Actions 的 **Build Klang Soda** 工作流手动触发，默认构建 WinUI 版本，产物保存在 Actions artifacts，不自动发布 Release。正式 WinUI Release 标签需包含 `winui` 和版本号，例如 `winui-v2.8.0.1`，供程序检查更新时识别。
+在 GitHub Actions 手动运行 **Build Klang Soda**。WinUI 作业先运行上述测试，再生成便携包和安装包，产物保存在 Actions artifacts 中。发布 Release 需要单独操作。应用更新检查会跳过草稿和预发布版，正式版标签需包含 `winui` 和版本号，例如 `winui-v2.8.4.3`。
 
 仓库中的 Qt/Python 目录保留历史源码，目前不包含 WinUI 版本的汽水接入功能；可选的旧版 Qt 构建默认关闭。
 

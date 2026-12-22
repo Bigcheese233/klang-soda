@@ -20,6 +20,15 @@ public sealed class SodaException : Exception
     }
 }
 
+internal sealed record SodaClientVersion(string Name, string Code)
+{
+    public static SodaClientVersion Legacy { get; } = new("3.7.0", "3070000");
+    private static SodaClientVersion Current { get; } = new("3.9.0", "3090000");
+
+    public static SodaClientVersion? Find(string name) => name == Current.Name ? Current
+        : name == Legacy.Name ? Legacy : null;
+}
+
 /// <summary>
 /// 汽水 HTTP 客户端。
 /// 安全边界：只有 api.qishui.com 的账号请求带 Cookie；媒体/RPC 绝对 URL 走 HTTPS + 域名白名单 + 逐跳校验，
@@ -30,8 +39,6 @@ internal sealed class SodaHttp
     public const string ApiHost = "api.qishui.com";
     public const string BaseUrl = "https://api.qishui.com";
     private const string Aid = "386088";
-    private const string VersionName = "3.7.0";
-    private const string VersionCode = "3070000";
     private const int MaxResponseChars = 8 * 1024 * 1024;
 
     public delegate Task<IReadOnlyDictionary<string, string>?> Signer(
@@ -56,14 +63,17 @@ internal sealed class SodaHttp
     private readonly Func<string> _installId;
     private readonly Func<bool> _loggedIn;
     private readonly Signer? _signer;
+    private readonly Func<SodaClientVersion>? _clientVersion;
 
-    public SodaHttp(Func<string?> cookieProvider, Func<string> deviceId, Func<string> installId, Func<bool> loggedIn, Signer? signer = null)
+    public SodaHttp(Func<string?> cookieProvider, Func<string> deviceId, Func<string> installId,
+        Func<bool> loggedIn, Signer? signer = null, Func<SodaClientVersion>? clientVersion = null)
     {
         _cookie = cookieProvider;
         _deviceId = deviceId;
         _installId = installId;
         _loggedIn = loggedIn;
         _signer = signer;
+        _clientVersion = clientVersion;
     }
 
     private static HttpClient CreateClient()
@@ -77,7 +87,7 @@ internal sealed class SodaHttp
             MaxConnectionsPerServer = 8,
         };
         var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) SodaMusic/3.7.0");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd($"Mozilla/5.0 (Windows NT 10.0; Win64; x64) SodaMusic/{SodaClientVersion.Legacy.Name}");
         return client;
     }
 
@@ -90,13 +100,13 @@ internal sealed class SodaHttp
     public static bool RequiresSignature(string path) =>
         SignedPathPrefixes.Any(prefix => path.StartsWith(prefix, StringComparison.Ordinal));
 
-    private string CommonQuery()
+    private string CommonQuery(SodaClientVersion version)
     {
         var query = new Dictionary<string, string>
         {
             ["aid"] = Aid, ["app_name"] = "luna_pc", ["region"] = "cn", ["geo_region"] = "cn", ["os_region"] = "cn",
             ["sim_region"] = "", ["device_id"] = _deviceId(), ["cdid"] = "", ["iid"] = _installId(),
-            ["version_name"] = VersionName, ["version_code"] = VersionCode, ["channel"] = "official",
+            ["version_name"] = version.Name, ["version_code"] = version.Code, ["channel"] = "official",
             ["build_mode"] = "release", ["ac"] = "wifi", ["tz_name"] = TimeZoneInfo.Local.Id,
             ["device_platform"] = "windows", ["device_type"] = "Windows",
             ["os_version"] = Environment.OSVersion.Version.ToString(3), ["fp"] = _deviceId(),
@@ -106,12 +116,14 @@ internal sealed class SodaHttp
 
     public async Task<JsonDocument> PostAsync(string path, object? body, CancellationToken ct)
     {
-        var url = $"{BaseUrl}{path}?{CommonQuery()}";
+        var version = _clientVersion?.Invoke() ?? SodaClientVersion.Legacy;
+        var url = $"{BaseUrl}{path}?{CommonQuery(version)}";
         using var request = new HttpRequestMessage(HttpMethod.Post, url)
         {
             Content = new StringContent(body == null ? "{}" : JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
         };
         await ApplyHeadersAsync(request, path, url, ct).ConfigureAwait(false);
+        SetApiUserAgent(request, version);
         return await SendAsync(request, path, ct).ConfigureAwait(false);
     }
 
@@ -119,11 +131,16 @@ internal sealed class SodaHttp
     {
         var extra = query == null ? "" : "&" + string.Join("&", query.Select(kv =>
             $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}"));
-        var url = $"{BaseUrl}{path}?{CommonQuery()}{extra}";
+        var version = _clientVersion?.Invoke() ?? SodaClientVersion.Legacy;
+        var url = $"{BaseUrl}{path}?{CommonQuery(version)}{extra}";
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         await ApplyHeadersAsync(request, path, url, ct).ConfigureAwait(false);
+        SetApiUserAgent(request, version);
         return await SendAsync(request, path, ct).ConfigureAwait(false);
     }
+
+    private static void SetApiUserAgent(HttpRequestMessage request, SodaClientVersion version) =>
+        request.Headers.UserAgent.ParseAdd($"Mozilla/5.0 (Windows NT 10.0; Win64; x64) SodaMusic/{version.Name}");
 
     private async Task ApplyHeadersAsync(HttpRequestMessage request, string path, string url, CancellationToken ct)
     {

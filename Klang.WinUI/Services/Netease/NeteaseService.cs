@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -16,6 +16,19 @@ using QRCoder;
 namespace Klang_WinUI.Services.Netease;
 
 /// <summary>网易云业务层（对应 Qt 版 netease_service）：登录、歌单、搜索、取音源与缓存、歌词。</summary>
+/// <summary>一条网易云评论。Avatar 是缩略图地址（不是网易云的地址时为空）；ReplyTo 是它回复的那条（“@昵称：内容”）。</summary>
+public sealed record NeteaseComment(string Nickname, string Avatar, string Content, long Likes, DateTime Time, string? ReplyTo)
+{
+    public string LikesText => Likes >= 10000 ? $"{Likes / 10000.0:0.#}w" : Likes.ToString();
+    public string TimeText => Time.Year == DateTime.Now.Year ? Time.ToString("M-d") : Time.ToString("yyyy-M-d");
+    public bool HasReply => !string.IsNullOrEmpty(ReplyTo);
+    public Microsoft.UI.Xaml.Visibility ReplyVisibility => HasReply ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
+    /// <summary>头像（界面线程上取）。</summary>
+    public Microsoft.UI.Xaml.Media.ImageSource? AvatarImage =>
+        Uri.TryCreate(Avatar, UriKind.Absolute, out var u) ? new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(u) { DecodePixelWidth = 64 } : null;
+    public string Initial => string.IsNullOrEmpty(Nickname) ? "?" : Nickname[..1];
+}
+
 public sealed class NeteaseService : ICloudSource
 {
     private static readonly Lazy<NeteaseService> _instance = new(() => new NeteaseService());
@@ -71,6 +84,8 @@ public sealed class NeteaseService : ICloudSource
         _cacheDir = Path.Combine(
             StateService.ResolveDataDirectory(), "netease_cache");
         Directory.CreateDirectory(_cacheDir);
+        // 上次退出时没下完的边下边播临时文件
+        ProgressiveDownload.CleanStaleParts(_cacheDir);
         RestoreSession();
     }
 
@@ -152,6 +167,7 @@ public sealed class NeteaseService : ICloudSource
         State.NeteaseNickname = (string?)profile["nickname"] ?? L.T("网易云用户");
         State.NeteaseAvatarUrl = (string?)profile["avatarUrl"] ?? "";
         IsLoggedIn = State.NeteaseUserId != 0;
+        if (IsLoggedIn) _ = RefreshLikedAsync();
     }
 
     /// <summary>申请二维码；返回 unikey 与 PNG 字节。</summary>
@@ -234,8 +250,67 @@ public sealed class NeteaseService : ICloudSource
     {
         _client.ResetCookies();
         IsLoggedIn = false;
+        lock (_likedLock) _liked = null;
         SaveSession();
         LoginChanged?.Invoke();
+    }
+
+    #endregion
+
+    #region 喜欢（我喜欢的音乐）
+
+    private HashSet<string>? _liked;   // “我喜欢的音乐”里的歌曲 id；null = 还没取到
+    private readonly object _likedLock = new();
+
+    public bool SupportsLike => true;
+
+    public bool? IsLiked(string cloudId)
+    {
+        lock (_likedLock) return _liked == null ? null : _liked.Contains(cloudId);
+    }
+
+    /// <summary>取“我喜欢的音乐”的歌曲 id 列表（登录后调用一次）。</summary>
+    private async Task RefreshLikedAsync()
+    {
+        try
+        {
+            var res = await _client.WeapiAsync("/weapi/song/like/get", new JsonObject { ["uid"] = State.NeteaseUserId.ToString() }).ConfigureAwait(false);
+            if ((int?)res?["code"] != 200) return;
+            var set = new HashSet<string>();
+            foreach (var id in res!["ids"]?.AsArray() ?? new JsonArray())
+                if ((long?)id is long v and not 0) set.Add(v.ToString());
+            lock (_likedLock) _liked = set;
+            LikedChanged?.Invoke();
+        }
+        catch (Exception ex) { App.LogError("Netease liked", ex.Message); }
+    }
+
+    /// <summary>“我喜欢”的列表取到或改变了（可能在后台线程触发）。</summary>
+    public event Action? LikedChanged;
+
+    /// <summary>加入 / 移出“我喜欢的音乐”（网易云网页版点红心用的接口）。</summary>
+    public async Task<bool> SetLikedAsync(string cloudId, bool liked)
+    {
+        if (!IsLoggedIn || !long.TryParse(cloudId, System.Globalization.NumberStyles.None, null, out var id)) return false;
+        try
+        {
+            var res = await _client.WeapiAsync("/weapi/radio/like", new JsonObject
+            {
+                ["alg"] = "itembased", ["trackId"] = id.ToString(), ["like"] = liked ? "true" : "false", ["time"] = "3"
+            }).ConfigureAwait(false);
+            if ((int?)res?["code"] != 200) return false;
+            lock (_likedLock)
+            {
+                _liked ??= new HashSet<string>();
+                if (liked) _liked.Add(cloudId); else _liked.Remove(cloudId);
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            App.LogError("Netease like", ex.Message);
+            return false;
+        }
     }
 
     #endregion
@@ -256,12 +331,17 @@ public sealed class NeteaseService : ICloudSource
             if (pl == null) continue;
             long id = (long?)pl["id"] ?? 0;
             if (id == 0) continue;
+            // 歌单封面：网易云图片地址后面加 ?param=宽y高 就能直接拿缩略图
+            string cover = (string?)pl["coverImgUrl"] ?? "";
+            if (cover.Length > 0 && NetGuard.IsNeteaseUrl(cover)) cover = cover.Split('?')[0] + "?param=120y120";
+            else cover = "";
             list.Add(new CloudPlaylist
             {
                 Id = id.ToString(),
                 Name = (string?)pl["name"] ?? L.T("未命名歌单"),
                 TrackCount = (int?)pl["trackCount"] ?? 0,
-                IsLiked = (int?)pl["specialType"] == 5
+                IsLiked = (int?)pl["specialType"] == 5,
+                CoverUrl = cover,
             });
         }
         return list;
@@ -274,27 +354,41 @@ public sealed class NeteaseService : ICloudSource
         return ParseSongs(res!["data"]?["dailySongs"]?.AsArray());
     }
 
-    public async Task<List<TrackItem>> GetPlaylistTracksAsync(string playlistId)
+    /// <summary>
+    /// 歌单里的歌曲。整个过程放到后台线程（解析上千首歌、查本地缓存都不占界面线程）。
+    /// 歌单详情带上 n 后，tracks 里通常已经是全部歌曲的详情，不用再逐批查；
+    /// 只有 tracks 里缺的（超长歌单）才补查歌曲详情，每批 500 首、几批同时发。
+    /// </summary>
+    public Task<List<TrackItem>> GetPlaylistTracksAsync(string playlistId) => Task.Run(async () =>
     {
-        if (!long.TryParse(playlistId, System.Globalization.NumberStyles.None, null, out var plId)) return new();
+        if (!long.TryParse(playlistId, System.Globalization.NumberStyles.None, null, out var plId)) return new List<TrackItem>();
         var res = await _client.WeapiAsync("/weapi/v6/playlist/detail", new JsonObject
         {
-            ["id"] = plId.ToString(), ["offset"] = "0", ["total"] = "true", ["limit"] = "1000"
-        });
-        if ((int?)res?["code"] != 200) return new();
+            ["id"] = plId.ToString(), ["offset"] = "0", ["total"] = "true", ["limit"] = "1000", ["n"] = "1000"
+        }).ConfigureAwait(false);
+        if ((int?)res?["code"] != 200) return new List<TrackItem>();
         var pl = res!["playlist"];
+        var tracks = pl?["tracks"]?.AsArray() ?? new JsonArray();
         var ids = (pl?["trackIds"]?.AsArray() ?? new JsonArray())
             .Select(t => (long?)t?["id"] ?? 0).Where(i => i != 0).Take(1000).ToList();
+        if (ids.Count == 0) return ParseSongs(tracks);
 
-        var songs = new JsonArray();
-        for (int i = 0; i < ids.Count; i += 100)
+        var byId = new Dictionary<long, JsonNode>();
+        foreach (var t in tracks)
+            if (t != null && ((long?)t["id"] ?? 0) is var id and not 0) byId[id] = t;
+
+        var missing = ids.Where(i => !byId.ContainsKey(i)).ToList();
+        if (missing.Count > 0)
         {
-            var detail = await GetTrackDetailAsync(ids.Skip(i).Take(100));
-            foreach (var s in detail?["songs"]?.AsArray() ?? new JsonArray())
-                songs.Add(s?.DeepClone());
+            var batches = Enumerable.Range(0, (missing.Count + 499) / 500).Select(b => missing.Skip(b * 500).Take(500).ToList()).ToList();
+            var details = await Task.WhenAll(batches.Select(b => GetTrackDetailAsync(b))).ConfigureAwait(false);
+            foreach (var d in details)
+            foreach (var s in d?["songs"]?.AsArray() ?? new JsonArray())
+                if (s != null && ((long?)s["id"] ?? 0) is var id and not 0) byId[id] = s;
         }
-        return songs.Count > 0 ? ParseSongs(songs) : ParseSongs(pl?["tracks"]?.AsArray());
-    }
+        // 按歌单里的顺序排
+        return ParseSongs(ids.Where(byId.ContainsKey).Select(i => byId[i]));
+    });
 
     private Task<JsonNode?> GetTrackDetailAsync(IEnumerable<long> ids)
     {
@@ -304,14 +398,35 @@ public sealed class NeteaseService : ICloudSource
     }
 
     public async Task<List<TrackItem>> SearchAsync(string keyword, int limit = 50)
+        => await TrySearchAsync(keyword, limit) ?? new();
+
+    /// <summary>
+    /// 搜索；请求失败（网络错误、被限流、接口返回错误码）时返回 null，和“搜到 0 首”区分开。
+    /// 自动补全靠这个判断要不要稍后重试：以前失败也当成“没搜到”，歌曲被标成已查过，再也不会补。
+    /// </summary>
+    public async Task<List<TrackItem>?> TrySearchAsync(string keyword, int limit = 50)
     {
         var kw = (keyword ?? "").Trim();
         if (kw.Length == 0) return new();
-        var res = await _client.WeapiAsync("/weapi/search/get", new JsonObject
+        JsonNode? res;
+        try
         {
-            ["s"] = kw, ["type"] = "1", ["limit"] = limit.ToString(), ["offset"] = "0"
-        });
-        if ((int?)res?["code"] != 200) return new();
+            res = await _client.WeapiAsync("/weapi/search/get", new JsonObject
+            {
+                ["s"] = kw, ["type"] = "1", ["limit"] = limit.ToString(), ["offset"] = "0"
+            });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            App.LogError("Netease search", ex.Message);
+            return null;
+        }
+        int code = (int?)res?["code"] ?? 0;
+        if (code != 200)
+        {
+            App.LogError("Netease search", $"code {code}");
+            return null;
+        }
         var songs = res!["result"]?["songs"]?.AsArray();
         if (songs == null || songs.Count == 0) return new();
 
@@ -336,10 +451,13 @@ public sealed class NeteaseService : ICloudSource
         return ParseSongs(songs);
     }
 
-    private List<TrackItem> ParseSongs(JsonArray? songs)
+    private List<TrackItem> ParseSongs(JsonArray? songs) => ParseSongs((IEnumerable<JsonNode?>?)songs);
+
+    private List<TrackItem> ParseSongs(IEnumerable<JsonNode?>? songs)
     {
         var tracks = new List<TrackItem>();
         if (songs == null) return tracks;
+        var cache = new CloudCacheIndex(_cacheDir);   // 整个列表只扫一次缓存目录
         int index = 1;
         foreach (var s in songs)
         {
@@ -355,7 +473,7 @@ public sealed class NeteaseService : ICloudSource
 
             var t = MakeTrack(index++, id, (string?)s["name"] ?? L.T("未知曲目"),
                 artist.Length > 0 ? artist : "未知歌手", (string?)album?["name"] ?? "", ms / 1000.0,
-                (string?)album?["picUrl"] ?? (string?)s["picUrl"] ?? "");
+                (string?)album?["picUrl"] ?? (string?)s["picUrl"] ?? "", cache);
             // 歌曲详情 / 歌单 / 推荐里是 mv，搜索结果里是 mvid；没有 MV 时是 0
             long mv = (long?)(s["mv"] ?? s["mvid"]) ?? 0;
             t.MvId = mv.ToString();
@@ -364,7 +482,7 @@ public sealed class NeteaseService : ICloudSource
         return tracks;
     }
 
-    private TrackItem MakeTrack(int index, string id, string title, string artist, string album, double duration, string coverUrl)
+    private TrackItem MakeTrack(int index, string id, string title, string artist, string album, double duration, string coverUrl, CloudCacheIndex cache)
     {
         var t = new TrackItem
         {
@@ -379,14 +497,13 @@ public sealed class NeteaseService : ICloudSource
             CoverUrl = coverUrl,
             FormatBadge = L.T("云端")
         };
-        var cached = FindCachedAudio(id);
+        var cached = cache.FindAudio(id, PreferredQuality);
         if (cached != null)
         {
             t.FilePath = cached;
             t.FormatBadge = L.T("已缓存");
         }
-        var cover = CachedCoverPath(id);
-        t.CoverPath = File.Exists(cover) ? cover : null;
+        t.CoverPath = cache.HasCover(id) ? CachedCoverPath(id) : null;
         return t;
     }
 
@@ -394,38 +511,22 @@ public sealed class NeteaseService : ICloudSource
     public List<TrackItem> FromSnapshots(IEnumerable<OnlineTrackSnapshot> list)
     {
         var tracks = new List<TrackItem>();
+        var cache = new CloudCacheIndex(_cacheDir);
         int index = 1;
         foreach (var s in list)
         {
             if (!long.TryParse(s.CloudId, System.Globalization.NumberStyles.None, null, out var n) || n == 0) continue;
-            tracks.Add(MakeTrack(index++, s.CloudId, s.Title, s.Artist, s.Album, s.Duration, s.CoverUrl));
+            tracks.Add(MakeTrack(index++, s.CloudId, s.Title, s.Artist, s.Album, s.Duration, s.CoverUrl, cache));
         }
         return tracks;
     }
+
 
     #endregion
 
     #region 音源解析与缓存
 
     private string CachedCoverPath(string id) => Path.Combine(_cacheDir, $"{id}_cover.jpg");
-
-    private string? FindCachedAudio(string id)
-    {
-        try
-        {
-            var pref = $"{id}_{PreferredQuality}.";
-            return Directory.EnumerateFiles(_cacheDir, $"{id}_*.*")
-                .Where(f => new[] { ".flac", ".m4a", ".mp3", ".ogg" }.Contains(Path.GetExtension(f).ToLowerInvariant())
-                            && new FileInfo(f).Length > 10240)
-                .OrderBy(f => Path.GetFileName(f).StartsWith(pref) ? 0 : 1)
-                .ThenByDescending(f => File.GetLastWriteTimeUtc(f))
-                .FirstOrDefault();
-        }
-        catch
-        {
-            return null;
-        }
-    }
 
     private async Task<(string Url, string Type, int Br, string Level)?> GetStreamInfoAsync(
         string id, string quality, CancellationToken ct)
@@ -469,18 +570,20 @@ public sealed class NeteaseService : ICloudSource
     {
         if (!track.IsOnline) return !string.IsNullOrEmpty(track.FilePath);
 
-        // 这首歌正在预缓冲：等它下完直接用，不再另开一次下载
+        // 这首歌正在预缓冲：已经开始下载的话够播了就用（边下边播），还在取地址时等它
         Task<bool>? pending;
         lock (_prefetching) _prefetching.TryGetValue(track.CloudId, out pending);
-        if (pending != null)
+        if (pending != null && ProgressiveDownload.FindByKey(DownloadKey(track.CloudId)) == null)
         {
             try { await pending.WaitAsync(ct); }
             catch (OperationCanceledException) { throw; }
             catch { }
             // 下完后走下面的常规流程：命中缓存，立即返回，并把路径 / 音质写到这个曲目对象上
         }
-        return await ResolveCoreAsync(track, ct);
+        return await ResolveCoreAsync(track, ct, progressive: true);
     }
+
+    private string DownloadKey(string id) => Key + ":" + id;
 
     private readonly Dictionary<string, Task<bool>> _prefetching = new();
 
@@ -510,7 +613,7 @@ public sealed class NeteaseService : ICloudSource
             if (_prefetching.ContainsKey(id)) return;
             var task = Task.Run(async () =>
             {
-                try { return await ResolveCoreAsync(track, CancellationToken.None); }
+                try { return await ResolveCoreAsync(track, CancellationToken.None, progressive: false); }
                 catch { return false; }
                 finally { lock (_prefetching) _prefetching.Remove(id); }
             });
@@ -518,7 +621,12 @@ public sealed class NeteaseService : ICloudSource
         }
     }
 
-    private async Task<bool> ResolveCoreAsync(TrackItem track, CancellationToken ct)
+    /// <summary>
+    /// 取得可播放的文件。progressive = 边下边播：开始下载后，下够一小段就返回（路径是最终的缓存路径，
+    /// 文件下完前播放引擎通过 <see cref="ProgressiveDownload"/> 读取），下载在后台继续；
+    /// 否则（预缓冲）等整首下完才返回。
+    /// </summary>
+    private async Task<bool> ResolveCoreAsync(TrackItem track, CancellationToken ct, bool progressive)
     {
         var id = track.CloudId;
         // id 会拼进缓存文件名，只接受纯数字（也可能来自保存的状态文件）
@@ -539,6 +647,10 @@ public sealed class NeteaseService : ICloudSource
             }
         }
 
+        // 这首已经在下载了（预缓冲，或刚才播放时开始的）：不再另开一次
+        if (ProgressiveDownload.FindByKey(DownloadKey(id)) is { } running)
+            return await UseDownloadAsync(track, running, ct, progressive);
+
         var info = await GetStreamInfoAsync(id, quality, ct);
         if (info == null) return false;
         var (url, type, br, level) = info.Value;
@@ -551,45 +663,37 @@ public sealed class NeteaseService : ICloudSource
             return true;
         }
 
-        var tmp = final + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        try
+        var dl = new ProgressiveDownload(DownloadKey(id), final, level, type, br) { IsPrefetch = !progressive };
+        if (!dl.Register())
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.TryAddWithoutValidation("Referer", "https://music.163.com/");
-            using var dl = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-            using var rsp = await dl.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (!rsp.IsSuccessStatusCode) return false;
-            // 跟随重定向后也必须还在网易云的域名下
-            if (!NetGuard.IsNeteaseUri(rsp.RequestMessage?.RequestUri)) return false;
-            long? expected = rsp.Content.Headers.ContentLength;
-            long written = 0;
-            await using (var src = await rsp.Content.ReadAsStreamAsync(ct))
-            await using (var dst = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                var buf = new byte[64 * 1024];
-                int n;
-                while ((n = await src.ReadAsync(buf, ct)) > 0)
-                {
-                    await dst.WriteAsync(buf.AsMemory(0, n), ct);
-                    written += n;
-                }
-            }
-            // 被截断的下载不能当成有效缓存
-            if (written <= 10240 || (expected.HasValue && written != expected.Value)) return false;
-            File.Move(tmp, final, true);
-            Apply(track, final, level, type, br);
-            EnforceCacheQuota();
-            return true;
-        }
-        catch (OperationCanceledException) { throw; }
-        catch
-        {
+            // 同时有别处刚开始下载同一首（比如预缓冲）：用那一个
+            if (ProgressiveDownload.FindByKey(DownloadKey(id)) is { } other) return await UseDownloadAsync(track, other, ct, progressive);
             return false;
         }
-        finally
+        // 预缓冲不随切歌取消；播放发起的下载由 CancelPlaybackDownloads 在换到另一首云端歌曲时取消
+        _ = Task.Run(() => DownloadAsync(dl, url));
+        return await UseDownloadAsync(track, dl, ct, progressive);
+    }
+
+    /// <summary>边下边播时等到够播（否则等下完），然后把路径和音质写到曲目上。</summary>
+    private static async Task<bool> UseDownloadAsync(TrackItem track, ProgressiveDownload dl, CancellationToken ct, bool progressive)
+    {
+        bool ok = progressive ? await dl.WaitReadyAsync(ct) : await dl.Completion.WaitAsync(ct);
+        if (!ok) return false;
+        Apply(track, dl.FinalPath, dl.Level, dl.Type, dl.Bitrate);
+        return true;
+    }
+
+    private async Task DownloadAsync(ProgressiveDownload dl, string url)
+    {
+        HttpRequestMessage Make()
         {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.TryAddWithoutValidation("Referer", "https://music.163.com/");
+            return req;
         }
+        // 跟随重定向后也必须还在网易云的域名下
+        if (await dl.RunAsync(Make, NetGuard.IsNeteaseUri).ConfigureAwait(false)) EnforceCacheQuota();
     }
 
     private static void Apply(TrackItem t, string path, string quality, string ext, int br)
@@ -656,6 +760,80 @@ public sealed class NeteaseService : ICloudSource
     /// 这首歌的 MV：可选画质和指定画质的播放地址（只认网易云的域名）。没有 MV 时返回 null。
     /// 歌曲对象里没有 MV 编号时（比如从保存的队列恢复的）先查一次歌曲详情。
     /// </summary>
+    // ---- 私人 FM ----
+    public bool HasPersonalFm => true;
+
+    public async Task<List<TrackItem>> GetPersonalFmAsync()
+    {
+        if (!IsLoggedIn) return new();
+        try
+        {
+            var res = await _client.WeapiAsync("/weapi/v1/radio/get", new JsonObject()).ConfigureAwait(false);
+            if ((int?)res?["code"] != 200) { App.LogError("Netease FM", $"code {(int?)res?["code"]}"); return new(); }
+            return ParseSongs(res!["data"]?.AsArray());
+        }
+        catch (Exception ex) { App.LogError("Netease FM", ex.Message); return new(); }
+    }
+
+    public async Task<bool> FmDislikeAsync(string cloudId)
+    {
+        if (!IsLoggedIn || !long.TryParse(cloudId, System.Globalization.NumberStyles.None, null, out var id)) return false;
+        try
+        {
+            var res = await _client.WeapiAsync("/weapi/radio/trash/add", new JsonObject
+            {
+                ["alg"] = "RT", ["songId"] = id.ToString(), ["time"] = "25"
+            }).ConfigureAwait(false);
+            return (int?)res?["code"] == 200;
+        }
+        catch (Exception ex) { App.LogError("Netease FM dislike", ex.Message); return false; }
+    }
+
+    /// <summary>这首歌对应的网易云歌曲 id：网易云曲目直接用，本地歌曲用联网补全时匹配到的；没有返回 null。</summary>
+    public static string? SongIdFor(TrackItem? t)
+    {
+        if (t == null) return null;
+        string id = t.IsOnline ? (t.CloudSource == CloudSources.NeteaseKey ? t.CloudId : "") : t.MetaNeteaseId;
+        return long.TryParse(id, System.Globalization.NumberStyles.None, null, out var n) && n > 0 ? id : null;
+    }
+
+    /// <summary>热门评论（最多 limit 条）和评论总数。请求失败返回 null。</summary>
+    public async Task<(List<NeteaseComment> Hot, long Total)?> GetHotCommentsAsync(string songId, int limit = 30, CancellationToken ct = default)
+    {
+        if (!long.TryParse(songId, System.Globalization.NumberStyles.None, null, out var id) || id == 0) return null;
+        string rid = "R_SO_4_" + id;
+        JsonNode? res;
+        try
+        {
+            res = await _client.WeapiAsync("/weapi/v1/resource/hotcomments/" + rid, new JsonObject
+            {
+                ["rid"] = rid, ["limit"] = limit.ToString(), ["offset"] = "0", ["beforeTime"] = "0"
+            }, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            App.LogError("Netease comments", ex.Message);
+            return null;
+        }
+        if ((int?)res?["code"] != 200) return null;
+        var list = new List<NeteaseComment>();
+        foreach (var c in res!["hotComments"]?.AsArray() ?? new JsonArray())
+        {
+            if (c == null) continue;
+            var replied = c["beReplied"]?.AsArray()?.FirstOrDefault();
+            string avatar = (string?)c["user"]?["avatarUrl"] ?? "";
+            list.Add(new NeteaseComment(
+                (string?)c["user"]?["nickname"] ?? "",
+                NetGuard.IsNeteaseUrl(avatar) ? avatar.Split('?')[0] + "?param=64y64" : "",
+                (string?)c["content"] ?? "",
+                (long?)c["likedCount"] ?? 0,
+                DateTimeOffset.FromUnixTimeMilliseconds((long?)c["time"] ?? 0).LocalDateTime,
+                replied == null ? null : $"@{(string?)replied["user"]?["nickname"]}：{(string?)replied["content"]}"));
+        }
+        long total = (long?)res["total"] ?? list.Count;
+        return (list, total);
+    }
+
     public async Task<MvStream?> GetMvAsync(TrackItem track, int preferredHeight, CancellationToken ct = default)
     {
         await EnsureMvIdAsync(track, ct);

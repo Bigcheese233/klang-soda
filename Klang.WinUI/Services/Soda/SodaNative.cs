@@ -4,10 +4,10 @@ using System.Text.Json;
 
 namespace Klang_WinUI.Services.Soda;
 
-/// <summary>官方 3.7.0 原生组件定位（只读；不启动官方客户端，不读它的账号数据）。</summary>
+/// <summary>定位受支持的官方原生组件（只读；不启动官方客户端，不读它的账号数据）。</summary>
 internal static class SodaNative
 {
-    public sealed record Components(string Root, string? DeviceNode, string? BdmsNode, string? MetaSec, string Version);
+    public sealed record Components(string Root, string DeviceNode, string BdmsNode, string MetaSec, SodaClientVersion Version);
 
     /// <summary>物理用户目录优先：开发环境可能重定向 LOCALAPPDATA，这里直接拼真实用户配置文件路径。</summary>
     private static IEnumerable<string> CandidateRoots()
@@ -20,44 +20,48 @@ internal static class SodaNative
         yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Soda Music");
     }
 
-    /// <summary>只接受固定 3.7.0；发现其它版本时返回 null，并在 note 里说明，避免新旧协议混用。</summary>
-    public static Components? Locate(out string? note)
+    public static Components? Locate(out string? note) => Locate(CandidateRoots(), out note);
+
+    /// <summary>优先选择较新的受支持版本，并要求三个组件都来自同一安装目录。</summary>
+    internal static Components? Locate(IEnumerable<string> roots, out string? note)
     {
         note = null;
         var overrideDir = Environment.GetEnvironmentVariable("KLANG_SODA_SDK_DIR");
         if (!string.IsNullOrWhiteSpace(overrideDir) && Directory.Exists(overrideDir))
         {
-            var components = Inspect(overrideDir, "override");
+            // 未标注版本的既有开发目录沿用旧配置。官方版本目录可直接指定。
+            var version = SodaClientVersion.Find(Path.GetFileName(Path.TrimEndingDirectorySeparator(overrideDir)))
+                ?? SodaClientVersion.Legacy;
+            var components = Inspect(overrideDir, version);
             if (components != null) return components;
-            note = "KLANG_SODA_SDK_DIR 下没有 device.node/bdms.node";
+            note = "KLANG_SODA_SDK_DIR 中的官方汽水组件不齐全";
         }
 
-        foreach (var root in CandidateRoots())
+        var installed = roots.Distinct(StringComparer.OrdinalIgnoreCase)
+            .SelectMany(VersionDirs)
+            .OrderByDescending(entry => entry.Number)
+            .ToArray();
+        foreach (var entry in installed)
         {
-            if (!Directory.Exists(root)) continue;
-            foreach (var versionDir in VersionDirs(root))
-            {
-                var version = Path.GetFileName(versionDir);
-                if (version != "3.7.0")
-                {
-                    note = $"只支持 3.7.0，发现 {version}";
-                    continue;
-                }
-                var components = Inspect(versionDir, version);
-                if (components != null) return components;
-            }
+            if (SodaClientVersion.Find(Path.GetFileName(entry.Dir)) is not { } version) continue;
+            var components = Inspect(entry.Dir, version);
+            if (components != null) { note = null; return components; }
+            note ??= $"官方汽水音乐 {version.Name} 的运行组件不齐全，请修复安装";
         }
+        note ??= installed.Length > 0
+            ? $"当前安装的是汽水音乐 {installed[0].Number}，Klang Soda 支持 3.7.0 和 3.9.0"
+            : "未找到官方汽水音乐 3.7.0 或 3.9.0，请先安装";
         return null;
     }
 
-    private static Components? Inspect(string dir, string version)
+    private static Components? Inspect(string dir, SodaClientVersion version)
     {
         var device = FindFile(dir, "device.node");
         var bdms = FindFile(dir, "bdms.node");
-        if (device == null && bdms == null) return null;
+        if (device == null || bdms == null) return null;
         // metasecml.dll 有多个副本（如 mssdk\ 与 app.asar.unpacked\），优先取与 bdms.node 同目录的那份。
         var meta = NearbyMeta(bdms) ?? NearbyMeta(device) ?? FindFile(dir, "metasecml.dll");
-        return new Components(dir, device, bdms, meta, version);
+        return meta == null ? null : new Components(dir, device, bdms, meta, version);
     }
 
     private static string? NearbyMeta(string? module)
@@ -67,18 +71,14 @@ internal static class SodaNative
         return File.Exists(candidate) ? candidate : null;
     }
 
-    /// <summary>优先 3.7.0；没有则取最高版本目录（物理路径下通常只有一个版本目录）。</summary>
-    private static IEnumerable<string> VersionDirs(string root)
+    private static IEnumerable<(string Dir, Version Number)> VersionDirs(string root)
     {
         string[] dirs;
+        if (!Directory.Exists(root)) yield break;
         try { dirs = Directory.GetDirectories(root); } catch { yield break; }
-        var parsed = dirs
-            .Select(d => (Dir: d, Version: Version.TryParse(Path.GetFileName(d), out var v) ? v : null))
-            .OrderByDescending(x => x.Version ?? new Version(0, 0));
-        var preferred = parsed.FirstOrDefault(x => x.Version?.ToString(3) == "3.7.0");
-        if (preferred.Dir != null) yield return preferred.Dir;
-        foreach (var item in parsed)
-            if (item.Dir != preferred.Dir) yield return item.Dir;
+        foreach (var dir in dirs)
+            if (Version.TryParse(Path.GetFileName(dir), out var version))
+                yield return (dir, version);
     }
 
     private static string? FindFile(string dir, string name)
@@ -95,8 +95,8 @@ internal static class SodaNative
     {
         using var sha = System.Security.Cryptography.SHA256.Create();
         var hash = Convert.ToHexString(sha.ComputeHash(
-            System.Text.Encoding.UTF8.GetBytes(components.Root + "|" + components.Version)), 0, 8).ToLowerInvariant();
-        return components.Version == "override" ? "override" : $"{components.Version}-{hash}";
+            System.Text.Encoding.UTF8.GetBytes(components.Root + "|" + components.Version.Name)), 0, 8).ToLowerInvariant();
+        return $"{components.Version.Name}-{hash}";
     }
 
     /// <summary>
@@ -116,7 +116,7 @@ internal static class SodaNative
         var device = CopyComponent(components.DeviceNode, destRoot);
         var bdms = CopyComponent(components.BdmsNode, destRoot);
         var meta = CopyComponent(components.MetaSec, destRoot);
-        if (device == null && bdms == null) return null;
+        if (device == null || bdms == null || meta == null) return null;
         return new Components(destRoot, device, bdms, meta, components.Version);
     }
 

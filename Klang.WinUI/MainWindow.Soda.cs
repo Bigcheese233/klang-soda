@@ -10,13 +10,14 @@ public sealed partial class MainWindow
     private bool _sodaViewVisible;
     private bool _sodaChoosing;
     private bool _sodaAdvancing;
-    private bool _sodaWarming;
     private string _sodaAccount = "";
     private SodaFeedQueue? _sodaFeed;
     private readonly CancellationTokenSource _sodaLifetime = new();
     private CancellationTokenSource? _sodaSelection;
     private CancellationTokenSource? _sodaChannel;
     private int _sodaSelectionVersion;
+    private int _sodaAdvanceVersion;
+    private CancellationToken _sodaAdvanceHorizon;
 
     private void InitializeSoda()
     {
@@ -37,6 +38,7 @@ public sealed partial class MainWindow
         ResetSodaChannel();
         if (_currentTrack?.SodaId.Length > 0)
         {
+            _horizonPlayback.Cancel();
             _onlineCts?.Cancel();
             _playSeq++;
             AudioEngineService.Instance.Stop();
@@ -68,10 +70,9 @@ public sealed partial class MainWindow
 
     private CancellationToken BeginSodaSelection()
     {
-        _sodaSelection?.Cancel();
-        _sodaSelection?.Dispose();
+        _horizonPlayback.Cancel();
+        CancelPendingSodaPlayback();
         _sodaSelection = CancellationTokenSource.CreateLinkedTokenSource(_sodaLifetime.Token);
-        _sodaSelectionVersion++;
         return _sodaSelection.Token;
     }
 
@@ -100,10 +101,9 @@ public sealed partial class MainWindow
             _sodaChannel = CancellationTokenSource.CreateLinkedTokenSource(_sodaLifetime.Token);
             _sodaFeed = queue;
             _sodaChoosing = false;
-            LeftNavPane.SetExternalQueue(queue.Tracks);
+            LeftNavPane.ReplaceQueue(queue.Tracks);
             SodaHome.ShowTracks(queue.Tracks, mode.Name, mode);
             PlayTrack(first);
-            queue.MarkPlayed(first);
             SodaHome.SetPlaybackStatus(L.F("正在播放 · {0}", mode.Name));
             _ = WarmSodaQueueAsync();
         }
@@ -129,11 +129,12 @@ public sealed partial class MainWindow
             if (mode == null || _sodaFeed?.Mode.Key != mode.Key)
             {
                 _sodaChannel?.Cancel();
+                _sodaChannel?.Dispose();
+                _sodaChannel = null;
                 _sodaFeed = null;
-                LeftNavPane.SetExternalQueue(tracks);
+                LeftNavPane.ReplaceQueue(tracks);
             }
             PlayTrack(track);
-            _sodaFeed?.MarkPlayed(track);
             SodaHome.SetPlaybackStatus(L.T("正在播放"));
         }
         catch (OperationCanceledException) { }
@@ -144,20 +145,26 @@ public sealed partial class MainWindow
     private bool HasSodaFeed => _sodaFeed != null && ReferenceEquals(LeftNavPane.Queue, _sodaFeed.Tracks)
         && _currentTrack?.SodaId.Length > 0;
 
-    private bool TryPlaySodaNext()
+    private bool TryPlaySodaNext(CancellationToken horizonPlayback)
     {
         if (_sodaChoosing) return true;
         if (!HasSodaFeed) return false;
-        if (!_sodaAdvancing) _ = AdvanceSodaAsync();
+        if (!_sodaAdvancing || _sodaAdvanceHorizon.IsCancellationRequested)
+            _ = AdvanceSodaAsync(horizonPlayback);
         return true;
     }
 
-    private async Task AdvanceSodaAsync()
+    private async Task AdvanceSodaAsync(CancellationToken horizonPlayback)
     {
         var queue = _sodaFeed!;
         var current = _currentTrack;
-        var ct = _sodaChannel?.Token ?? _sodaLifetime.Token;
+        var channel = _sodaChannel?.Token ?? _sodaLifetime.Token;
+        using var linked = horizonPlayback.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(channel, horizonPlayback) : null;
+        var ct = linked?.Token ?? channel;
         int version = _sodaSelectionVersion;
+        int advanceVersion = ++_sodaAdvanceVersion;
+        _sodaAdvanceHorizon = horizonPlayback;
         _sodaAdvancing = true;
         try
         {
@@ -171,32 +178,46 @@ public sealed partial class MainWindow
                 ct.ThrowIfCancellationRequested();
                 if (_sodaFeed != queue || _currentTrack != current || version != _sodaSelectionVersion) return;
                 _preChosenNext = null;
-                PlayTrack(next);
-                queue.MarkPlayed(next);
+                PlayTrack(next, horizonPlayback: horizonPlayback);
                 SodaHome.RefreshPlayingQueue(queue.Tracks, queue.Mode);
                 SodaHome.SetPlaybackStatus(L.F("正在播放 · {0}", queue.Mode.Name));
                 _ = WarmSodaQueueAsync();
                 return;
             }
-            if (_sodaFeed == queue && _currentTrack == current && version == _sodaSelectionVersion)
+            if (!ct.IsCancellationRequested && _sodaFeed == queue && _currentTrack == current && version == _sodaSelectionVersion)
+            {
                 SodaHome.SetPlaybackStatus(L.T("当前模式暂时没有更多可播放的歌曲，请重试"));
+                FinishHorizonPlaybackStart(horizonPlayback);
+            }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (_sodaFeed == queue && version == _sodaSelectionVersion)
-            { SodaHome.SetPlaybackStatus(ex.Message); BottomTransportBar.UpdateLyricSnippet(ex.Message); }
+            if (!ct.IsCancellationRequested && _sodaFeed == queue && version == _sodaSelectionVersion)
+            {
+                SodaHome.SetPlaybackStatus(ex.Message);
+                BottomTransportBar.UpdateLyricSnippet(ex.Message);
+                FinishHorizonPlaybackStart(horizonPlayback);
+            }
         }
-        finally { _sodaAdvancing = false; }
+        finally
+        {
+            if (advanceVersion == _sodaAdvanceVersion)
+            {
+                _sodaAdvancing = false;
+                _sodaAdvanceHorizon = default;
+            }
+        }
     }
 
     private async Task WarmSodaQueueAsync()
     {
-        if (!HasSodaFeed || _sodaWarming || _sodaChoosing) return;
+        if (!HasSodaFeed || _sodaChoosing || _prefetchFromId == _currentTrack!.Id) return;
         var queue = _sodaFeed!;
         var current = _currentTrack!;
         var ct = _sodaChannel?.Token ?? _sodaLifetime.Token;
-        _sodaWarming = true;
+        // 进度回调会反复进入。每首只预取一次，失败时由下一首操作重试。
+        _prefetchFromId = current.Id;
         try
         {
             int index = queue.Tracks.IndexOf(current);
@@ -206,26 +227,51 @@ public sealed partial class MainWindow
         }
         catch (OperationCanceledException) { }
         catch { /* Background prefetch must not interrupt playback. Next provides a retry. */ }
-        finally { _sodaWarming = false; }
+    }
+
+    private bool SodaPlaybackPending => _sodaChoosing || _sodaAdvancing ||
+        (_pendingOnlineStart && _currentTrack?.SodaId.Length > 0);
+
+    private bool PausePendingSodaPlayback()
+    {
+        if (!SodaPlaybackPending) return false;
+        _horizonPlayback.Cancel();
+        CancelPendingSodaPlayback();
+        var engine = AudioEngineService.Instance;
+        if (_pendingOnlineStart)
+        {
+            // PlayTrack 已切换显示曲目，淡出中的音源仍属于上一首，不能在恢复时继续它。
+            _playSeq++;
+            _pendingOnlineStart = false;
+            _onlineCts?.Cancel();
+            engine.Stop();
+        }
+        else engine.Pause();
+        _media.SetPlaybackState(false, _currentTrack != null);
+        SodaHome.SetPlaybackStatus(L.T("已暂停"));
+        BottomTransportBar.UpdateLyricSnippet(L.T("已暂停"));
+        return true;
     }
 
     private void ResetSodaChannel()
     {
-        _sodaSelection?.Cancel();
-        _sodaChannel?.Cancel();
-        _sodaSelectionVersion++;
-        _sodaChoosing = false;
         _sodaFeed = null;
+        CancelPendingSodaPlayback();
     }
 
     private void CancelPendingSodaPlayback()
     {
         _sodaSelection?.Cancel();
+        _sodaSelection?.Dispose();
+        _sodaSelection = null;
+        _sodaChannel?.Cancel();
         _sodaSelectionVersion++;
         _sodaChoosing = false;
-        _sodaChannel?.Cancel();
+        _sodaAdvanceVersion++;
+        _sodaAdvancing = false;
+        _sodaAdvanceHorizon = default;
         _sodaChannel?.Dispose();
-        _sodaChannel = CancellationTokenSource.CreateLinkedTokenSource(_sodaLifetime.Token);
+        _sodaChannel = _sodaFeed == null ? null : CancellationTokenSource.CreateLinkedTokenSource(_sodaLifetime.Token);
     }
 
     private void CloseSoda()

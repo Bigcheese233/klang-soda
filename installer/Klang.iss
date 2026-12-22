@@ -1,8 +1,12 @@
 ; Klang Soda (WinUI 3) 独立安装程序；与上游 Klang 使用不同安装标识和目录。
-; ISCC.exe /DAppVersion=2.8.0.1 /DSourceDir=..\publish\KlangSoda installer\Klang.iss
+; ISCC.exe /DAppVersion=2.8.4.3 /DSourceDir=..\publish\KlangSoda installer\Klang.iss
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
+#endif
+; 文件版本信息只能是纯数字（2.8.4）；测试版 AppVersion 是 2.8.4-beta.1，另外传 AppVersionNum
+#ifndef AppVersionNum
+  #define AppVersionNum AppVersion
 #endif
 #ifndef SourceDir
   #define SourceDir "..\publish\KlangSoda"
@@ -17,7 +21,7 @@ AppPublisher=Bigcheese233
 AppPublisherURL=https://github.com/Bigcheese233/klang-soda
 AppSupportURL=https://github.com/Bigcheese233/klang-soda/issues
 AppUpdatesURL=https://github.com/Bigcheese233/klang-soda/releases
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#AppVersionNum}
 DefaultDirName={autopf}\Klang Soda
 DefaultGroupName=Klang Soda
 DisableProgramGroupPage=yes

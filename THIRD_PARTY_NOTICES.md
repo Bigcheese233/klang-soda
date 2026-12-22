@@ -42,3 +42,7 @@ QQ 音乐请求格式、签名与扫码流程沿用上游对 [luren-dc/QQMusicAp
 | Codrops RainEffect / Lucas Bebber | 沿用上游的算法参考与 Codrops 许可说明 |
 
 准确包版本见 `Klang.WinUI/Klang.WinUI.csproj`，完整上游依赖及 PyQt6 旧版引用保留于 [UPSTREAM_README.md](docs/UPSTREAM_README.md) 和对应源码/供应目录。NuGet 包的许可信息以其包内声明为准；未将第三方代码归为本项目原创。
+
+## 2.8.4.3 同步来源
+
+本版同步 [gwj0323/klang 的 klang.net 分支](https://github.com/gwj0323/klang/tree/4ac3086)，包含可选 AI 功能和 FH6 联动。依赖、模型来源与许可说明见[该版本上游说明](docs/UPSTREAM_README.md)。

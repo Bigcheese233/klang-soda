@@ -8,8 +8,9 @@
 
 ## 汽水外部组件
 
-- 本机需安装官方汽水音乐 **3.7.0**。程序只定位并暂存 `device.node`、`bdms.node`、`metasecml.dll` 这三件公共组件，不读取官方账号数据库，不修改官方安装目录。
-- 其它版本不会自动当作 3.7.0 混用。开发时可通过 `KLANG_SODA_SDK_DIR` 指定组件目录，兼容性仍由使用者验证。
+- 本机需安装官方汽水音乐 **3.7.0 或 3.9.0**。两版都在时优先使用组件齐全的 3.9.0。程序只定位并按版本暂存 `device.node`、`bdms.node`、`metasecml.dll`，不读取官方账号数据库，不修改官方安装目录。
+- 其他版本需要单独验证。开发时可通过 `KLANG_SODA_SDK_DIR` 指定 3.7.0 或 3.9.0 的版本目录；无版本名的旧开发目录沿用 3.7.0 配置。
+- 登录页加载官方脚本失败时，会在下载阶段给出网络或 DNS 提示。确认能访问提示里的脚本域名，再关闭窗口重试。出现官方安全验证时，仍按页面提示完成。
 - 扫码窗口需要本机可用的 WebView2 Runtime。官方组件、WebView2、账号验证与网络均不是随附 Node 能替代的。
 
 Node 查找顺序：`KLANG_SODA_NODE_EXE` / `KLANG_SODA_NODE` 有效显式覆盖 → 应用随附 Node → PATH → `Program Files\nodejs`。随附版本不向系统安装 Node，也不修改系统 PATH。
@@ -22,9 +23,11 @@ Node 查找顺序：`KLANG_SODA_NODE_EXE` / `KLANG_SODA_NODE` 有效显式覆盖
 
 | 相对路径 | 用途 |
 | --- | --- |
-| `player_state.json` / `.bak` | 曲库、设置、任务栏偏好及 DPAPI 保护的网易云凭据 |
+| `player_state.json`、`player_state.bak` | 设置、任务栏偏好、云端队列快照及 DPAPI 保护的网易云和 QQ 音乐凭据 |
+| `library.json`、`library.bak` | 本地曲库索引和曲目元数据 |
+| `listening.jsonl` | 听歌报告使用的本地记录，可在设置中清空 |
 | `CoversCache`、`covers`、`LyricsCache`、`LyricsChosen`、`Waveforms` | 封面、歌词与波形缓存 |
-| `netease_cache` | 网易云媒体缓存 |
+| `netease_cache`、`qqmusic_cache`、`cloud_lists` | 网易云和 QQ 音乐媒体缓存、歌单快照 |
 | `soda/session.bin` | 当前汽水会话，使用当前 Windows 用户作用域 DPAPI 加密 |
 | `soda/device.json` | 本项目独立的设备注册标识与注册状态 |
 | `soda/native/<版本-哈希>` | 本机官方公共组件的暂存副本，不来自安装包 |
@@ -37,7 +40,7 @@ Node 查找顺序：`KLANG_SODA_NODE_EXE` / `KLANG_SODA_NODE` 有效显式覆盖
 登录窗口会区分设备准备、页面读取和 WebView2 启动等失败阶段。日志只记录阶段、异常类型和 HRESULT，不写 Cookie、账号、设备标识或完整接口响应。
 
 1. **未找到 Node**：正式包应重新运行发布准备脚本；源码运行需检查 Node 查找路径。显式环境变量会覆盖随附版本。
-2. **官方原生组件不可用/版本不匹配**：确认本机确实存在官方 3.7.0 及三件组件。安装 Node 或修复 WebView2不能解决这一项。
+2. **官方原生组件不可用或版本不匹配**：确认本机存在官方 3.7.0 或 3.9.0，且三件组件齐全。仅保留旧版本文件夹不足以继续使用旧组件。
 3. **缺少 login.js**：发布资源不完整，应重新发布/安装。
 4. **无法启动 WebView2**：检查或修复本机 WebView2 Runtime。
 5. **注册/请求超时**：检查到汽水官方服务和必要 CDN 的连接；不要公开日志中的个人路径或凭据。

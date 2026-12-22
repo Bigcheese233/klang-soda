@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Http;
@@ -52,7 +52,27 @@ public static class UpdateService
 
     public static string CurrentVersionText
     {
-        get { var v = CurrentVersion; return v.ToString(v.Revision > 0 ? 4 : 3); }
+        get
+        {
+            var v = CurrentVersion;
+            var text = v.ToString(v.Revision > 0 ? 4 : 3);
+            return PreReleaseLabel is { } label ? $"{text} {label}" : text;
+        }
+    }
+
+    private static readonly Regex PreRx = new(@"-(alpha|beta|rc)\.?(\d+)?", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>测试版标记（项目文件里写 2.8.4-beta.1 时是 “Beta 1”）；正式版为 null。</summary>
+    public static string? PreReleaseLabel
+    {
+        get
+        {
+            var info = Assembly.GetEntryAssembly()?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "";
+            var m = PreRx.Match(info);
+            if (!m.Success) return null;
+            string kind = m.Groups[1].Value.ToLowerInvariant() switch { "rc" => "RC", "alpha" => "Alpha", _ => "Beta" };
+            return m.Groups[2].Success ? $"{kind} {m.Groups[2].Value}" : kind;
+        }
     }
 
     private static readonly Regex VersionRx = new(@"(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?", RegexOptions.Compiled);
@@ -134,6 +154,8 @@ public static class UpdateService
                 .FirstOrDefault();
         }
 
-        return new UpdateInfo(current, best, tagName, name, notes, pageUrl, download, best > current);
+        // 测试版（2.8.4 Beta 1）在同号正式版（2.8.4）出来后也要提示更新
+        bool newer = best > current || (PreReleaseLabel != null && best == current);
+        return new UpdateInfo(current, best, tagName, name, notes, pageUrl, download, newer);
     }
 }

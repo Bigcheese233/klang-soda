@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Klang.WinUI/Services/SodaFeedQueue.cs" Link="SodaFeedQueue.cs" />
+    <Compile Include="../../Klang.WinUI/Services/Soda/SodaModels.cs" Link="SodaModels.cs" />
+    <Compile Include="../../Klang.WinUI/Services/Cloud/OnlineQueueSnapshot.cs" Link="OnlineQueueSnapshot.cs" />
+  </ItemGroup>
+</Project>

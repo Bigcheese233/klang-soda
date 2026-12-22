@@ -3,12 +3,12 @@
 ## 当前基础
 
 - 原项目与作者：[gwj0323/klang](https://github.com/gwj0323/klang)。
-- 已同步上游版本：**2.8.0**。
-- 上游提交：[`e39735cfd79e12c31fc14d938efe71e990b08078`](https://github.com/gwj0323/klang/commit/e39735cfd79e12c31fc14d938efe71e990b08078)。
-- 本项目候选版本：**2.8.0.1**。第四段用于独立维护修订，不改变上游版本的含义。
+- 已同步上游版本：**2.8.4**（klang.net）。
+- 上游提交：[`4ac308637b938bf0abef234eed1617ec88054e7c`](https://github.com/gwj0323/klang/commit/4ac308637b938bf0abef234eed1617ec88054e7c)。
+- 本项目源码版本为 **2.8.4.3**。第四段用于独立维护修订，不改变上游版本的含义。
 - 原始上游说明保留为 [UPSTREAM_README.md](UPSTREAM_README.md)，原始 LICENSE 与 Git 历史保留。
 
-本轮保留了上游新增/修复的播放队列、歌词候选选择、独立音频分析子进程、曲库与歌词处理，以及 WindowHelpers 的拖动和跨屏 DPI 处理、CrashReporter 的事件日志编码修复。
+2026-12-22 复核上游 main 与 klang.net，两者仍指向 4ac3086。2.8.4.3 新增四个 XInput 槽位的手柄切歌支持。2.8.4.2 基于本地 2.8.4.1 修复动态队列快照、暂停时的请求取消以及重复预取。保留汽水 3.7.0 / 3.9.0 登录兼容、预览版数据隔离、私人 FM、热评、可选 AI 和 FH6 联动。
 
 ## 2.8.0.1 同步（2026-11-24）
 
@@ -39,8 +39,8 @@
 
 ```powershell
 # 本地同步示例；不自动创建提交，也不推送。
-git fetch upstream main
-git merge --no-commit --no-ff upstream/main
+git fetch https://github.com/gwj0323/klang.git refs/heads/klang.net:refs/remotes/upstream/klang.net
+git merge --no-commit --no-ff upstream/klang.net
 ```
 
 合并后确认更新检查没有重新指向上游、缓存没有回到原版目录、分析子进程入口仍保留，以及 Node 打包步骤仍位于 WinUI 作业内。提交与上传应在查看具体差异和验证结果后单独确认。

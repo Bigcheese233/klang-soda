@@ -20,6 +20,8 @@ public sealed class CloudPlaylist
     public int TrackCount { get; init; }
     /// <summary>平台的“我喜欢”歌单。</summary>
     public bool IsLiked { get; init; }
+    /// <summary>歌单封面（小图地址，属于该平台）；没有时为空。</summary>
+    public string CoverUrl { get; init; } = "";
     public string CountText => L.F("{0} 首", TrackCount);
 }
 
@@ -43,6 +45,8 @@ public interface ICloudSource
 
     bool IsLoggedIn { get; }
     string Nickname { get; }
+    /// <summary>头像地址；没有时为空（界面显示昵称首字）。</summary>
+    string AvatarUrl => "";
     /// <summary>登录状态变化（可能在后台线程触发，订阅方自行切线程）。</summary>
     event Action? LoginChanged;
     /// <summary>启动后静默校验登录状态。</summary>
@@ -87,6 +91,31 @@ public interface ICloudSource
 
     /// <summary>动态封面（短视频，静音循环播放），下载到缓存后返回本地路径；没有或不支持时返回 null。</summary>
     Task<string?> GetDynamicCoverAsync(string cloudId, CancellationToken ct = default) => Task.FromResult<string?>(null);
+
+    #endregion
+
+    #region 喜欢（同步到平台的“我喜欢”歌单）
+
+    /// <summary>点爱心能不能直接加到平台的“我喜欢”歌单。</summary>
+    bool SupportsLike => false;
+
+    /// <summary>这首歌是不是已经在平台的“我喜欢”里；还不知道（没登录、列表还没取到）时返回 null。</summary>
+    bool? IsLiked(string cloudId) => null;
+
+    /// <summary>加入 / 移出平台的“我喜欢”。返回是否成功。</summary>
+    Task<bool> SetLikedAsync(string cloudId, bool liked) => Task.FromResult(false);
+
+    #endregion
+
+    #region 私人 FM（一首接一首的推荐）
+
+    bool HasPersonalFm => false;
+
+    /// <summary>取下一批私人 FM 歌曲（每次几首）。失败返回空列表。</summary>
+    Task<List<TrackItem>> GetPersonalFmAsync() => Task.FromResult(new List<TrackItem>());
+
+    /// <summary>私人 FM 里点“不喜欢”：告诉平台以后少推这类歌。</summary>
+    Task<bool> FmDislikeAsync(string cloudId) => Task.FromResult(false);
 
     #endregion
 

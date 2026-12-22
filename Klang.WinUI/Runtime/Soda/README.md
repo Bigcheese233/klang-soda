@@ -14,9 +14,9 @@
   查找顺序为有效 `KLANG_SODA_NODE_EXE` / `KLANG_SODA_NODE` 显式覆盖 → 应用的 `Runtime/Soda/Node/node.exe` → PATH → `Program Files\nodejs`。
   找不到时相关能力不可用；本地播放与网易云功能不依赖汽水的 Node 桥。
 - 官方原生组件（`device.node`、`bdms.node`、`metasecml.dll`）**不随本仓库分发**。
-  程序会从用户本机已装的固定版本 **3.7.0** 读取这三件公共组件，复制到数据目录
+  程序会从用户本机已装的固定版本 **3.7.0 或 3.9.0** 读取这三件公共组件，复制到数据目录
   `StateService.ResolveDataDirectory()/soda/native/<版本-哈希>/` 后在同目录加载；
-  不改官方安装目录、不读取官方账号数据。发现其它版本时不静默混用，直接报“只支持 3.7.0”。
+  不改官方安装目录、不读取官方账号数据。发现其它版本时不静默混用，缺少兼容组件时提示用户检查版本。
 - `KLANG_SODA_SDK_DIR` 可显式覆盖组件目录（开发/临时排查用），同样只接受这三件公共组件。
 
 ## 许可

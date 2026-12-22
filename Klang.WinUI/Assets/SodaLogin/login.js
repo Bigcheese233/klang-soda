@@ -5,9 +5,10 @@
   const ORIGIN = 'https://api.qishui.com';
   if (location.origin !== ORIGIN) return;
   const config = window.klangLoginConfig;
-  const state = window.klangLoginState = { status: 'loading', qr: '', message: '正在连接汽水音乐…' };
+  const state = window.klangLoginState = { status: 'loading', phase: 'sdk-download', qr: '', message: '' };
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const message = text => { state.message = text; document.getElementById('status').textContent = text; };
+  const phase = (name, text) => { state.phase = name; message(text); };
   const error = (text, code = 'login') => Object.assign(new Error(text), { code });
   const scriptHosts = new Set(['lf-headquarters-speed.yhgfb-cn-static.com', 'lf-rc1.yhgfb-cn-static.com',
     'lf-cdn-tos.bytescm.com', 'lf3-cdn-tos.bytescm.com', 'lf6-cdn-tos.bytescm.com',
@@ -18,13 +19,13 @@
       throw error('官方验证组件的来源尚不受支持，请稍后重试。', 'verification');
     return url;
   }
-  async function script(value) {
+  async function script(value, failure = error('登录组件未能加载，请检查网络。', 'network'), timeoutMs = 20000) {
     const url = scriptUrl(value);
     await new Promise((resolve, reject) => {
       const element = document.createElement('script');
-      const timer = setTimeout(() => { element.remove(); reject(error('登录组件加载超时，请检查网络。', 'network')); }, 20000);
+      const timer = setTimeout(() => { element.remove(); reject(failure); }, timeoutMs);
       element.onload = () => { clearTimeout(timer); resolve(); };
-      element.onerror = () => { clearTimeout(timer); element.remove(); reject(error('登录组件未能加载，请检查网络。', 'network')); };
+      element.onerror = () => { clearTimeout(timer); element.remove(); reject(failure); };
       element.src = url.href;
       document.head.appendChild(element);
     });
@@ -148,14 +149,18 @@
     document.getElementById('qr').src = image;
   };
   async function run() {
-    await script('https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/glue/1.0.0.36/sdk-glue.js');
-    if (typeof window._SdkGlueInit !== 'function') throw error('汽水登录组件尚未就绪。');
+    phase('sdk-download', '正在加载汽水官方登录组件…');
+    await script('https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/glue/1.0.0.36/sdk-glue.js',
+      error('无法加载汽水官方登录组件。请检查网络是否能访问 lf-headquarters-speed.yhgfb-cn-static.com，然后关闭窗口重试。', 'sdk_network'), 12000);
+    phase('sdk-init', '正在初始化汽水官方登录组件…');
+    if (typeof window._SdkGlueInit !== 'function') throw error('汽水登录组件尚未就绪。', 'sdk_init');
     window._SdkGlueInit({ self: { aid: 386088, pageId: 24554 }, bdms: { aid: 386088, paths: ['/passport'] } });
     const initializationDeadline = Date.now() + 15000;
     while (!(typeof window.bdms?.init === 'function' && !window._SdkGlueLoadingMap?.bdms)) {
-      if (Date.now() > initializationDeadline) throw error('汽水登录组件初始化超时。', 'network');
+      if (Date.now() > initializationDeadline) throw error('汽水登录组件初始化超时，请检查网络后重试。', 'sdk_init');
       await sleep(100);
     }
+    phase('device', '正在连接汽水登录服务…');
     const opts = { aid: 386088, service: 'api.qishui.com', host: ORIGIN, unionHost: '', union: false, needFid: false, fid: '' };
     const device = await request('/ttwid/check/', JSON.stringify({ ...opts, migrate_priority: 0 }), {}, true);
     if (!Number.isFinite(Number(device.status_code))) throw error('汽水设备初始化未完成。');
@@ -170,6 +175,7 @@
       is_from_ttaccountsdk: '1', p_js_v: '2.4.13', p_js_t: 'pro', p_ver: '1.0.29', account_sdk_source: 'web',
       language: 'zh', biz_trace_id: trace, device_id: config.deviceId, install_id: config.installId,
       did: config.deviceId, iid: config.installId, device_platform: 'PC', version_code: config.versionCode });
+    phase('qr', '正在请求登录二维码…');
     const created = await passport('/passport/web/get_qrcode/?' + params + '&next=https%3A%2F%2Fapi.qishui.com&need_logo=false&need_short_url=false&is_new_login=1', undefined, flow);
     const token = created.data?.token;
     if (typeof token !== 'string' || token.length < 1 || token.length > 4096) throw error('汽水未返回有效二维码。');
@@ -179,7 +185,7 @@
     const qr = new URL('https://bff-pc.qishui.com/light/invoke/scan_login');
     qr.searchParams.set('token', token); qr.searchParams.set('os', 'Windows'); qr.searchParams.set('computer_name', config.computerName);
     state.qr = qr.href; state.status = 'waiting';
-    message('请用汽水音乐 App「搜索 → 扫一扫」扫码，并在手机确认登录此电脑。');
+    phase('scan', '请用汽水音乐 App「搜索 → 扫一扫」扫码，并在手机确认登录此电脑。');
     const body = new URLSearchParams({ need_logo: 'false', need_short_url: 'false', is_frontier: 'true',
       token, is_new_login: '1', next: ORIGIN }).toString();
     let polls = 0;

@@ -30,9 +30,12 @@ internal sealed class SodaFeedQueue
 
     public async Task<bool> LoadMoreAsync(CancellationToken ct)
     {
+        int count = Tracks.Count;
         await _gate.WaitAsync(ct);
         try
         {
+            // 预取和手动下一首可能同时等候同一批歌曲。
+            if (Tracks.Count > count) return true;
             if (!HasMore) return false;
             var batch = await _fetch(Mode, _played.ToArray(), _batches + 1, ct);
             ct.ThrowIfCancellationRequested();

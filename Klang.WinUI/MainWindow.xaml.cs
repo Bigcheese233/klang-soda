@@ -1,6 +1,7 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -38,6 +39,9 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+#if HORIZON_PREVIEW
+        Title = "Klang Soda · FH6 预览版";
+#endif
         L.Attach((FrameworkElement)Content, this);   // 界面里写死的文字按当前语言翻译，并跟随语言切换
 
         ExtendsContentIntoTitleBar = true;
@@ -63,6 +67,7 @@ public sealed partial class MainWindow : Window
         InitializeSoda();
         UpdateRail("all");
         ((FrameworkElement)Content).ActualThemeChanged += (s, e) => UpdateRail(_railTab);
+        ThemeService.AccentChanged += () => UpdateRail(_railTab);
         StageLyricsControl.CalibrationPicked += StageLyricsControl_CalibrationPicked;
         ImmersiveLayer.CloseRequested += (s, e) => CloseImmersive();
         MvLayer.CloseRequested += (s, e) => CloseMv(resume: true);
@@ -83,15 +88,25 @@ public sealed partial class MainWindow : Window
         ImmersiveLayer.NextRequested += (s, e) => PlayNext();
         _playMode = st.PlayMode is "loop_single" or "random" or "roam" ? st.PlayMode : "loop_list";
         if (st.SidebarCollapsed) SetSidebarOpen(false); 
-        LeftNavPane.ApplyViewState(st.NavSortMode, st.NavGroupMode);
+        LeftNavPane.ApplyViewState(st.NavSortMode, st.NavGroupMode, st.PlaylistSortMode);
 
         // 1. 初始化音频引擎调度器
         AudioEngineService.Instance.InitializeDispatcher(this.DispatcherQueue);
 
         // 1b. 系统媒体控件 (SMTC)：多媒体键与系统浮层
         _media.Initialize(this.DispatcherQueue);
-        _media.PlayRequested += () => { if (!AudioEngineService.Instance.IsPlaying) TogglePlayPause(); };
-        _media.PauseRequested += () => { if (AudioEngineService.Instance.IsPlaying) AudioEngineService.Instance.Pause(); };
+        _media.PlayRequested += () =>
+        {
+            if (SodaPlaybackPending) return;
+            _horizonPlayback.Cancel();
+            if (!AudioEngineService.Instance.IsPlaying) TogglePlayPause();
+        };
+        _media.PauseRequested += () =>
+        {
+            if (PausePendingSodaPlayback()) return;
+            if (_horizonPlayback.Cancel()) PauseHorizonPlayback();
+            else AudioEngineService.Instance.Pause();
+        };
         _media.NextRequested += PlayNext;
         _media.PrevRequested += PlayPrev;
         _media.SeekRequested += pos =>
@@ -112,6 +127,9 @@ public sealed partial class MainWindow : Window
             BottomTransportBar.UpdateProgress(current, total);
             TryPlanMix(current, total);
             TryPrefetchNext(current, total);
+            HighlightTick(current, total);
+            KaraokeTick(current, total);
+            EasterEggTick(current);
             if (ImmersiveLayer.IsOpen) ImmersiveLayer.UpdateProgress(current, total);
             StageLyricsControl.UpdatePlaybackTime(current + _lyricOffset); ImmersiveLayer.UpdateTime(current + _lyricOffset);
             _media.UpdateTimeline(current, total);
@@ -121,13 +139,6 @@ public sealed partial class MainWindow : Window
             _taskbarPlayerWindow?.UpdateLyric(activeIdx >= 0 && activeIdx < StageLyricsControl.Lyrics.Count
                 && StageLyricsControl.Lyrics[activeIdx].EndTime < 9000
                 ? StageLyricsControl.Lyrics[activeIdx].Text : null);
-            if (GalleryLayer.Visibility == Visibility.Visible)
-            {
-                var gl = StageLyricsControl.Lyrics;
-                bool real = activeIdx >= 0 && activeIdx < gl.Count && gl[activeIdx].EndTime < 9000;
-                GalleryLayer.SetProgress(current, total);
-                GalleryLayer.SetLyric(real && activeIdx > 0 ? gl[activeIdx - 1].Text : "", real ? gl[activeIdx].Text : "", real && activeIdx + 1 < gl.Count ? gl[activeIdx + 1].Text : "");
-            }
             if (activeIdx >= 0 && activeIdx < StageLyricsControl.Lyrics.Count)
             {
                 // “暂无歌词”之类的占位行不显示，改显示歌手
@@ -160,9 +171,9 @@ public sealed partial class MainWindow : Window
         AudioEngineService.Instance.StateChanged += (state) =>
         {
             bool isPlaying = (state == PlaybackState.Playing);
+            ListeningService.Instance.SetPlaying(isPlaying, _currentTrack);
             BottomTransportBar.IsPlaying = isPlaying;
             ImmersiveLayer.SetPlaying(isPlaying);
-            GalleryLayer.SetIsPlaying(isPlaying);
             StageCoverCard.SetPlaying(isPlaying);
             ApplyDynamicCover();
             UpdateEasterEgg();
@@ -175,16 +186,20 @@ public sealed partial class MainWindow : Window
         // 曲目自然播放结束，自动切下一首
         AudioEngineService.Instance.TrackEnded += () =>
         {
+            var horizonPlayback = _horizonPlayback.Token;
+            int seq = Volatile.Read(ref _playSeq);
             DispatcherQueue.SafeEnqueue(() =>
             {
+                if (horizonPlayback.IsCancellationRequested || seq != _playSeq) return;
+                _horizonDiagnostics?.PlaybackEvent("natural_track_end");
                 _endedNaturally = true;   // 引擎此时已复位，听了多少得靠这个标记告诉漫游模型：整首都听完了
                 if (_playMode == "loop_single" && _currentTrack != null)
                 {
-                    PlayTrack(_currentTrack);
+                    PlayTrack(_currentTrack, horizonPlayback: horizonPlayback);
                 }
                 else
                 {
-                    PlayNext();
+                    PlayNextCore(horizonPlayback);
                 }
             });
         };
@@ -193,7 +208,9 @@ public sealed partial class MainWindow : Window
         LeftNavPane.TrackSelected += (s, track) =>
         {
             // 点列表里的歌：缩略图“飞”到主界面的大封面位置（主封面可见、且确实换了一首时才做）
+            // 封面画廊盖着主界面时不飞：转场画在最上层，会在画廊上闪一下
             bool fly = track != _currentTrack && !_stageNarrow && !ImmersiveLayer.IsOpen
+                && GalleryLayer.Visibility != Visibility.Visible
                 && StageCoverCard.Visibility == Visibility.Visible
                 && LeftNavPane.PrepareCoverAnimation(track, "listCover");
             StageCoverCard.SkipNextCrossfade = fly;
@@ -202,10 +219,11 @@ public sealed partial class MainWindow : Window
             if (fly) StartCoverAnimation("listCover", StageCoverCard.CoverTarget);
         };
 
+        LeftNavPane.PlayFromHighlightRequested += (s, track) => PlayFromHighlight(track);
         GalleryLayer.CloseRequested += (s, e) => CloseGallery();
-        GalleryLayer.PlayPauseRequested += (s, e) => TogglePlayPause();
         GalleryLayer.AlbumPicked += (s, tracks) => LeftNavPane.PlayQueue(tracks);
         LeftNavPane.FavoriteToggled += (s, track) => ToggleFavorite(track);
+        LeftNavPane.FmRequested += OnFmRequested;
         LeftNavPane.CloudCoverReady += (s, track) => RefreshTrackCover(track);
         LeftNavPane.CoversAdjusted += (s, tracks) =>
         {
@@ -214,6 +232,7 @@ public sealed partial class MainWindow : Window
         MetadataService.Instance.TrackEnriched += track => DispatcherQueue.SafeEnqueue(() =>
         {
             RefreshTrackCover(track);
+            RefreshCommentsFor(track);   // 刚匹配到网易云 id，评论开着就能显示了
             // 歌手 / 专辑变了，且列表正按它们分组或排序时才重建，避免无谓闪动
             if (LeftNavPane.GroupMode is "artist" or "album" || LeftNavPane.SortMode is "artist" or "album")
                 LeftNavPane.RefreshView();
@@ -229,6 +248,7 @@ public sealed partial class MainWindow : Window
         {
             State.NavSortMode = LeftNavPane.SortMode;
             State.NavGroupMode = LeftNavPane.GroupMode;
+            State.PlaylistSortMode = LeftNavPane.PlaylistSortMode;
             StateService.Instance.RequestSave();
         };
 
@@ -350,9 +370,11 @@ public sealed partial class MainWindow : Window
         this.Closed += (s, e) =>
         {
             CloseSoda();
+            StopHorizon();
             _tray?.Dispose();
             _tray = null;
             SaveWindowAndAudioState();
+            ListeningService.Instance.End();
             LibraryService.Instance.FlushPendingSave();
             StateService.Instance.Flush();
             _media.Dispose();
@@ -362,6 +384,7 @@ public sealed partial class MainWindow : Window
             CrashReporter.Stop();   // 放在最后：退出过程中崩溃也算异常结束，下次启动会报告
         };
 
+        ConfigureHorizon();
         if (State.TaskbarPlayerEnabled) SetTaskbarPlayerEnabled(true);
     }
 
@@ -374,9 +397,12 @@ public sealed partial class MainWindow : Window
         try
         {
             Dialogs.SettingsDialog.DynamicCoverSettingChanged += () => LoadDynamicCover(_currentTrack);
-            Dialogs.SettingsDialog.EasterEggChanged += on => { StageCoverCard.SetEasterEggVisible(on); UpdateEasterEgg(); };
+            Dialogs.SettingsDialog.EasterEggChanged += on => { StageCoverCard.SetEasterEggVisible(on); UpdateEasterEgg(); ApplyMikuAccent(); };
             StageCoverCard.SetEasterEggVisible(State.EasterEgg);
+            StageCoverCard.SetEasterEggBirthday(IsMikuDay());
             UpdateEasterEgg();
+            // 网易云“我喜欢的音乐”列表取到后，同步当前云端歌曲的爱心
+            Services.Netease.NeteaseService.Instance.LikedChanged += () => DispatcherQueue.SafeEnqueue(() => SyncCloudFavorite(_currentTrack));
             foreach (var src in Services.Cloud.CloudSources.All)
             {
                 // 登录状态确认后（启动时恢复的云端歌曲常常早于这一步），补取当前歌曲的动态封面
@@ -407,7 +433,6 @@ public sealed partial class MainWindow : Window
                 if (online != null)
                 {
                     LeftNavPane.RestoreQueue(queue);
-                    _savedOnlineQueue = LeftNavPane.Queue;
                     PlayTrack(online, autoPlay: false);
                 }
             }
@@ -432,6 +457,8 @@ public sealed partial class MainWindow : Window
             if (added.Count > 0) MetadataService.Instance.Enqueue(added);
             LeftNavPane.RefreshView();
             AudioFeatureService.Instance.Enqueue(lib.Tracks);   // 后台慢慢给还没算过的歌提取声学特征
+            Services.Ai.AiIndexService.Instance.Kick();          // AI 功能开着时：补算听感向量和歌词索引
+            Services.Ai.AiService.Instance.Changed += () => DispatcherQueue.TryEnqueue(OnAiChanged);
 
             // 无损真伪检测：后台分析所有无损文件的频谱，结果出来后刷新徽标 / 列表
             QualityAnalysisService.Instance.Start(DispatcherQueue);
@@ -546,8 +573,10 @@ public sealed partial class MainWindow : Window
 
     #region 播放控制
 
-    private void PlayTrack(TrackItem track, bool autoPlay = true)
+    private void PlayTrack(TrackItem track, bool autoPlay = true, CancellationToken horizonPlayback = default)
     {
+        if (horizonPlayback.IsCancellationRequested) return;
+        if (!horizonPlayback.CanBeCanceled) _horizonPlayback.Cancel();
         if (MvLayer.IsOpen) CloseMv(resume: false);   // 切到别的歌（媒体键、托盘菜单等）：关掉 MV，不再恢复原来的歌
         CrashReporter.Note($"{(autoPlay ? "播放" : "载入")}：{track.Artist} - {track.Title}" +
             (track.IsOnline ? $"（{Services.Cloud.CloudSources.For(track)?.DisplayName ?? track.CloudSource}）" :$"（{System.IO.Path.GetExtension(track.FilePath)} {track.SampleRate}Hz/{track.BitDepth}bit）") +
@@ -558,11 +587,15 @@ public sealed partial class MainWindow : Window
         if (autoPlay && track.IsMissing && !track.IsOnline)
         {
             BottomTransportBar.UpdateLyricSnippet(L.T("文件丢失，无法播放：") + System.IO.Path.GetFileName(track.FilePath));
+            FinishHorizonPlaybackStart(horizonPlayback);
             return;
         }
         if (autoPlay)
         {
             LibraryService.Instance.RecordPlay(track);
+            // 听歌报告用的记录：引擎开始播放新歌时会通知“播放中”，那时才开始计时；
+            // 混音接入时声音不断，也不会再通知，直接开始计
+            ListeningService.Instance.Begin(track, _adoptingMix && AudioEngineService.Instance.IsPlaying);
 
             // 喂给漫游模型：上一首听了多少（自然播完 = 1；否则按进度算），这一首是不是漫游选的
             var engine = AudioEngineService.Instance;
@@ -587,6 +620,10 @@ public sealed partial class MainWindow : Window
         StageCoverCard.UpdateTrack(track);
         UpdateMvButton(track);
         UpdateEasterEgg();
+        UpdateEasterEggTrack(track);
+        RefreshCommentsFor(track);
+        FmOnTrackChanged(track);
+        if (autoPlay && State.EasterEgg) StageCoverCard.GreetEasterEgg();   // 切歌时小人打个招呼（启动恢复时不打）
         LoadDynamicCover(track);
         UpdateTrayTip();
         UpdateNarrowHeader(track);
@@ -599,13 +636,16 @@ public sealed partial class MainWindow : Window
             StageLyricsControl.LoadLyrics(track.IsCueTrack || track.IsOnline ? null : track.FilePath);
         SyncImmersive();
         BottomTransportBar.UpdateTrackState(track.Title, track.Artist, track.CoverPath);
+        if (track.IsOnline && Services.Cloud.CloudSources.For(track) is { SupportsLike: true } likeSrc && likeSrc.IsLiked(track.CloudId) is bool liked)
+            track.IsFavorite = liked;   // 云端歌曲的爱心以平台的“我喜欢”为准
         BottomTransportBar.SetFavorite(track.IsFavorite);
         BottomTransportBar.UpdateProgress(0, track.Duration);
         _ = LoadWaveformAsync(track);
         LeftNavPane.SetCurrentTrack(track);
         SodaHome.SetCurrentTrack(track);
-        GalleryLayer.SetCurrent(track);
+        if (GalleryLayer.Visibility == Visibility.Visible) GalleryLayer.SetCurrent(track);   // 关着时不解码它的大封面，打开时会设置
         _media.UpdateTrack(track);
+        ScheduleMemoryTrim();
         _media.SetPlaybackState(autoPlay, true);
 
         // 同步桌面歌词与迷你播放器
@@ -618,56 +658,30 @@ public sealed partial class MainWindow : Window
         if (!track.IsOnline && !track.IsCueTrack) _ = FillLocalMetaAsync(track);
 
         State.LastTrackId = track.Id;
-        SaveOnlineQueue(track);
+        State.LastOnlineQueue = _onlineQueueSnapshot.Capture(LeftNavPane.Queue, track);
         StateService.Instance.RequestSave();
 
         AudioEngineService.Instance.SetTrackReplayGain(track.ReplayGainDb, track.ReplayPeak);
 
         _playSeq++;
+        if (_adoptingMix) _horizonPlayingTrack = track;
         if (track.IsOnline)
         {
             // 混音接管过来的云端曲目：引擎已经在播了，这里只补歌词、封面等，不能再停掉重播
-            _ = PlayOnlineAsync(track, autoPlay, adopted: _adoptingMix);
+            _ = PlayOnlineAsync(track, autoPlay, _adoptingMix, horizonPlayback);
             return;
         }
 
         if (autoPlay && !_adoptingMix && !string.IsNullOrEmpty(track.FilePath))
         {
-            _ = PlayLocalAsync(track.FilePath, track.StartTime, track.EndTime, _playSeq);
+            _ = PlayLocalAsync(track.FilePath, track.StartTime, track.EndTime, _playSeq, horizonPlayback);
         }
+        else if (!_adoptingMix) FinishHorizonPlaybackStart(horizonPlayback);
     }
 
     private int _playSeq;
 
-    private const int MaxSavedOnlineQueue = 1000;
-    private List<TrackItem>? _savedOnlineQueue;
-
-    /// <summary>
-    /// 云端曲目不在曲库里，重启后无法按 LastTrackId 找回：把当前云端队列存成快照。
-    /// 队列没变时不重复生成；播放本地曲目后清空。
-    /// </summary>
-    private void SaveOnlineQueue(TrackItem track)
-    {
-        if (!track.IsOnline)
-        {
-            _savedOnlineQueue = null;
-            if (State.LastOnlineQueue.Count > 0) State.LastOnlineQueue = new();
-            return;
-        }
-        var queue = LeftNavPane.Queue;
-        if (ReferenceEquals(queue, _savedOnlineQueue) && queue.Contains(track)) return;
-
-        var online = queue.Where(t => t.IsOnline).ToList();
-        int i = online.IndexOf(track);
-        if (i < 0) { online = new List<TrackItem> { track }; i = 0; }
-        if (online.Count > MaxSavedOnlineQueue)
-        {
-            int start = Math.Clamp(i - MaxSavedOnlineQueue / 2, 0, online.Count - MaxSavedOnlineQueue);
-            online = online.GetRange(start, MaxSavedOnlineQueue);
-        }
-        State.LastOnlineQueue = online.Select(Services.Cloud.CloudSources.ToSnapshot).ToList();
-        _savedOnlineQueue = queue.Contains(track) ? queue : null;
-    }
+    private readonly Services.Cloud.OnlineQueueSnapshot _onlineQueueSnapshot = new();
 
     private System.Threading.CancellationTokenSource? _waveCts;
 
@@ -691,15 +705,28 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>正在播放时先淡出旧曲再起播，避免切歌时电平突然截断的爆音。</summary>
-    private async System.Threading.Tasks.Task PlayLocalAsync(string path, double start, double end, int seq)
+    private async System.Threading.Tasks.Task PlayLocalAsync(string path, double start, double end, int seq,
+        CancellationToken horizonPlayback)
     {
         var engine = AudioEngineService.Instance;
-        if (engine.IsPlaying)
+        if (engine.IsPlaying) await engine.FadeOutAndStopAsync(horizonPlayback);
+        if (seq != _playSeq || horizonPlayback.IsCancellationRequested) return;
+        // K 歌模式：已经分离过的歌直接放伴奏；没分离过的先放原曲，分离好后无缝换过去
+        var track = _currentTrack != null && _currentTrack.FilePath == path ? _currentTrack : null;
+        var inst = track != null ? KaraokeSourceFor(track) : null;
+        if (inst != null)
         {
-            await engine.FadeOutAndStopAsync();
-            if (seq != _playSeq) return; // 期间又切了别的曲目
+            engine.Play(inst);
+            _playingInstrumental = engine.HasSource;
+            if (!engine.HasSource) engine.Play(path, start, end);
         }
-        engine.Play(path, start, end);
+        else
+        {
+            engine.Play(path, start, end);
+            if (_karaoke && track != null) _ = ApplyKaraokeAsync(track);
+        }
+        if (engine.IsPlaying) _horizonPlayingTrack = track;
+        FinishHorizonPlaybackStart(horizonPlayback);
     }
 
     private System.Threading.CancellationTokenSource? _metaCts;
@@ -744,41 +771,48 @@ public sealed partial class MainWindow : Window
         catch { }
     }
 
-    private System.Threading.CancellationTokenSource? _onlineCts;
+    private CancellationTokenSource? _onlineCts;
+    private bool _pendingOnlineStart;
     private string _onlineStatus = "";
 
     /// <summary>云端曲目：取直链并下载缓存后播放，同时异步加载歌词。后点的曲目会取消先前的请求。</summary>
-    private async System.Threading.Tasks.Task PlayOnlineAsync(TrackItem track, bool autoPlay, bool adopted = false)
+    private async System.Threading.Tasks.Task PlayOnlineAsync(TrackItem track, bool autoPlay, bool adopted,
+        CancellationToken horizonPlayback)
     {
         _onlineCts?.Cancel();
         _onlineStatus = "";
-        var cts = _onlineCts = new System.Threading.CancellationTokenSource();
+        using var cts = horizonPlayback.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(horizonPlayback)
+            : new CancellationTokenSource();
+        _onlineCts = cts;
+        _pendingOnlineStart = autoPlay && !adopted;
         var ct = cts.Token;
-        var source = Services.Cloud.CloudSources.For(track);
-        if (source == null)
-        {
-            // 来源已不存在（例如曲目来自之后被移除的平台）
-            _onlineStatus = L.T("无法获取音源（不支持的云端来源）");
-            BottomTransportBar.UpdateLyricSnippet(_onlineStatus);
-            return;
-        }
-
         int seq = _playSeq;
-
-        // 歌词与音源并行获取（淡出旧曲的同时就开始请求）
-        var lyricTask = source.GetLyricsAsync(track.CloudId, ct);
-        if (!adopted)
-        {
-            BottomTransportBar.UpdateLyricSnippet(autoPlay ? L.T("正在获取云端音源…") : L.T("云端曲目"));
-
-            await AudioEngineService.Instance.FadeOutAndStopAsync();
-            if (ct.IsCancellationRequested || seq != _playSeq) return;
-        }
-
+        bool started = adopted;
         try
         {
+            var source = Services.Cloud.CloudSources.For(track);
+            if (source == null)
+            {
+                _onlineStatus = L.T("无法获取音源（不支持的云端来源）");
+                BottomTransportBar.UpdateLyricSnippet(_onlineStatus);
+                return;
+            }
+
+            // 歌词与音源并行获取（淡出旧曲的同时就开始请求）
+            var lyricTask = source.GetLyricsAsync(track.CloudId, ct);
+            if (!adopted)
+            {
+                BottomTransportBar.UpdateLyricSnippet(autoPlay ? L.T("正在获取云端音源…") : L.T("云端曲目"));
+                await AudioEngineService.Instance.FadeOutAndStopAsync(ct);
+                if (ct.IsCancellationRequested || seq != _playSeq) return;
+                // 上一首云端歌曲边下边播还没下完的，已经不听了：停止下载（预缓冲的下载不受影响）
+                Services.Cloud.ProgressiveDownload.CancelPlaybackDownloads();
+            }
+
             bool ok = await source.ResolveAsync(track, ct);
-            if (ct.IsCancellationRequested || _currentTrack != track) return;
+            if (ct.IsCancellationRequested || seq != _playSeq || _currentTrack != track) return;
+            _pendingOnlineStart = false;
 
             if (!ok)
             {
@@ -790,14 +824,31 @@ public sealed partial class MainWindow : Window
             else
             {
                 RefreshTrackCover(track);
-                if (!adopted && autoPlay && seq == _playSeq) AudioEngineService.Instance.Play(track.FilePath);
-                _ = LoadWaveformAsync(track);   // 云端音源缓存到本地后才有波形
+                if (!adopted && autoPlay && seq == _playSeq)
+                {
+                    // K 歌模式：这首云端歌曲已经分离过就直接放伴奏，否则先放原曲，下完、分离好再换
+                    var engine = AudioEngineService.Instance;
+                    var inst = KaraokeSourceFor(track);
+                    if (inst != null) { engine.Play(inst); _playingInstrumental = engine.HasSource; }
+                    if (!engine.HasSource) engine.Play(track.FilePath);
+                    started = engine.IsPlaying;
+                    if (started) _horizonPlayingTrack = track;
+                    if (_karaoke && !_playingInstrumental) _ = ApplyKaraokeAsync(track);
+                }
+                // 云端音源缓存到本地后才有波形；边下边播时等整首下完再算
+                if (Services.Cloud.ProgressiveDownload.Find(track.FilePath) is { } dl)
+                    _ = dl.Completion.ContinueWith(t =>
+                    {
+                        if (t.Result) DispatcherQueue.TryEnqueue(() => { if (_currentTrack == track) _ = LoadWaveformAsync(track); });
+                    }, System.Threading.Tasks.TaskScheduler.Default);
+                else
+                    _ = LoadWaveformAsync(track);
                 if (!adopted) BottomTransportBar.UpdateLyricSnippet(track.FormatBadge);
             }
 
             // 歌词与音源是否可用无关，都照常显示
             var bundle = await lyricTask;
-            if (ct.IsCancellationRequested || _currentTrack != track) return;
+            if (ct.IsCancellationRequested || seq != _playSeq || _currentTrack != track) return;
             if (!string.IsNullOrWhiteSpace(bundle.Lrc) && !LyricsService.HasChosen(track.Id))   // 用户选定过歌词就不覆盖
             {
                 var lines = LyricsService.Instance.ParseLrc(bundle.Lrc, bundle.Trans, bundle.Roma);
@@ -809,7 +860,17 @@ public sealed partial class MainWindow : Window
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (_currentTrack == track) BottomTransportBar.UpdateLyricSnippet(L.T("云端播放失败：") + ex.Message);
+            if (!ct.IsCancellationRequested && seq == _playSeq && _currentTrack == track)
+                BottomTransportBar.UpdateLyricSnippet(L.T("云端播放失败：") + ex.Message);
+        }
+        finally
+        {
+            if (ReferenceEquals(_onlineCts, cts))
+            {
+                _onlineCts = null;
+                _pendingOnlineStart = false;
+                if (!started && seq == _playSeq) FinishHorizonPlaybackStart(horizonPlayback);
+            }
         }
     }
 
@@ -818,6 +879,64 @@ public sealed partial class MainWindow : Window
     {
         if (!State.EasterEgg) return;
         StageCoverCard.UpdateEasterEgg(AudioEngineService.Instance.IsPlaying, _currentTrack?.Bpm ?? 0);
+    }
+
+    // ---- 初音的歌：彩蛋没打开时探头一次（每次启动最多一次），打开时更兴奋、副歌挥葱、跟着唱、0:39 冒“39!” ----
+    private bool _eggMiku, _mikuPeeked;
+    private double _eggLastPos = -1;
+
+    private static readonly System.Text.RegularExpressions.Regex MikuArtist =
+        new(@"初音ミク|初音未来|初音未來|hatsune\s*miku|miku\s*hatsune|(^|[^a-z])miku([^a-z]|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    private static readonly System.Text.RegularExpressions.Regex MikuTitle =
+        new(@"初音ミク|初音未来|初音未來|hatsune\s*miku|miku\s*hatsune", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    /// <summary>歌手里有初音（也认 feat. 写法），或者标题里写着“feat. 初音ミク”之类。</summary>
+    private static bool IsMikuTrack(TrackItem? t) =>
+        t != null && (MikuArtist.IsMatch(t.Artist ?? "") || MikuTitle.IsMatch(t.Title ?? ""));
+
+    private static bool IsMikuDay() => DateTime.Today is { Month: 3, Day: 9 } or { Month: 8, Day: 31 };
+
+    /// <summary>换歌时调用。</summary>
+    private void UpdateEasterEggTrack(TrackItem? track)
+    {
+        _eggMiku = IsMikuTrack(track);
+        _eggLastPos = -1;
+        StageCoverCard.SetEasterEggMiku(_eggMiku);
+        StageCoverCard.SetEasterEggBirthday(IsMikuDay());
+        ApplyMikuAccent();
+    }
+
+    /// <summary>彩蛋打开时，放初音的歌整个播放器的强调色换成她的应援色（葱绿 #39C5BB），切走后换回系统强调色。</summary>
+    private void ApplyMikuAccent() =>
+        ThemeService.SetAccentOverride(_eggMiku && State.EasterEgg ? Microsoft.UI.ColorHelper.FromArgb(255, 0x39, 0xC5, 0xBB) : null);
+
+    /// <summary>播放进度更新时调用。</summary>
+    private void EasterEggTick(double current)
+    {
+        var t = _currentTrack;
+        double last = _eggLastPos;
+        _eggLastPos = current;
+        if (t == null || !_eggMiku) return;
+        if (!State.EasterEgg)
+        {
+            // 放了几秒、封面在屏幕上时探一次头；没探成就等下一首初音的歌
+            if (!_mikuPeeked && current is > 4 and < 90 && !ImmersiveLayer.IsOpen && StageCoverCard.IsOnScreen)
+            {
+                _mikuPeeked = true;
+                StageCoverCard.PeekEasterEgg();
+            }
+            return;
+        }
+
+        bool chorus = Services.Ai.AiIndexService.Instance.CachedHighlight(t) is { Found: true, H: { } h } && current >= h.Start && current < h.End;
+        double lt = current + _lyricOffset;
+        var lyr = StageLyricsControl.Lyrics;
+        int i = LyricsService.Instance.FindActiveIndex(lyr, lt);
+        LyricLine? line = i >= 0 && i < lyr.Count && lyr[i].EndTime < 9000 && lt < lyr[i].EndTime && !string.IsNullOrWhiteSpace(lyr[i].Text) ? lyr[i] : null;
+        StageCoverCard.EasterEggSongTick(chorus, lt, line);
+
+        // 正常播放经过 0:39（拖进度跳过去的不算）
+        if (last >= 0 && last < 39 && current >= 39 && current - last < 1) StageCoverCard.PopEasterEgg("39!");
     }
 
     #region 启动时自动检查更新
@@ -834,8 +953,8 @@ public sealed partial class MainWindow : Window
         try { info = await UpdateService.CheckAsync(); }
         catch (Exception ex) { App.LogError("UpdateCheck", ex.Message); return; }
         if (!info.HasUpdate || info.Latest == null) return;
-        if (State.SkippedUpdateVersion == info.Latest.ToString(3)) return;
-        CrashReporter.Note("发现新版本 " + info.Latest.ToString(3));
+        if (State.SkippedUpdateVersion == info.Latest.ToString()) return;
+        CrashReporter.Note("发现新版本 " + info.Latest.ToString());
         _pendingUpdate = info;
         ShowPendingUpdate();
     }
@@ -857,7 +976,7 @@ public sealed partial class MainWindow : Window
                 Style = Application.Current.Resources["DefaultContentDialogStyle"] as Style,
                 RequestedTheme = ThemeService.Current,
                 XamlRoot = Content.XamlRoot,
-                Title = L.F("发现新版本 {0}", info.Latest!.ToString(3)),
+                Title = L.F("发现新版本 {0}", info.Latest!.ToString()),
                 Content = new StackPanel
                 {
                     Spacing = 10,
@@ -894,7 +1013,7 @@ public sealed partial class MainWindow : Window
             }
             else if (result == ContentDialogResult.Secondary)
             {
-                State.SkippedUpdateVersion = info.Latest.ToString(3);
+                State.SkippedUpdateVersion = info.Latest.ToString();
                 StateService.Instance.RequestSave();
             }
         }
@@ -1135,14 +1254,14 @@ public sealed partial class MainWindow : Window
 
     private void TogglePlayPause()
     {
+        bool ownedPlayback = _horizonPlayback.Cancel();
         // MV 播放中：系统媒体键 / 托盘菜单的播放暂停作用于 MV
         if (MvLayer.IsOpen) { MvLayer.TogglePlayPause(); return; }
         var engine = AudioEngineService.Instance;
-        if (_sodaChoosing || _sodaAdvancing)
+        if (PausePendingSodaPlayback()) return;
+        if (ownedPlayback && !engine.IsPlaying)
         {
-            CancelPendingSodaPlayback();
-            engine.Pause();
-            SodaHome.SetPlaybackStatus(L.T("已暂停"));
+            PauseHorizonPlayback();
             return;
         }
         if (_currentTrack != null && !engine.HasSource)
@@ -1161,6 +1280,15 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void ToggleAuxiliaryAudioPlayback(object? sender, EventArgs e)
+    {
+        if (PausePendingSodaPlayback()) return;
+        var engine = AudioEngineService.Instance;
+        if (!engine.HasSource && _currentTrack?.SodaId.Length > 0) { TogglePlayPause(); return; }
+        if (_horizonPlayback.Cancel() && !engine.IsPlaying) PauseHorizonPlayback();
+        else engine.TogglePlayPause();
+    }
+
     private TrackItem? _preChosenNext;
     private string? _preChosenReason;
     private bool _preChosenByRoam;
@@ -1173,6 +1301,8 @@ public sealed partial class MainWindow : Window
         // “下一首播放”点过的歌优先，不受随机 / 漫游模式影响
         foreach (var up in LeftNavPane.UpNext)
             if (up != _currentTrack && (!up.IsMissing || up.IsOnline)) return up;
+
+        if (FmActive) return FmPickNext();   // 私人 FM：按顺序放，不随机、不循环
 
         var tracks = LeftNavPane.Queue;
         if (tracks.Count == 0) return null;
@@ -1216,8 +1346,15 @@ public sealed partial class MainWindow : Window
 
     private void PlayNext()
     {
+        _horizonPlayback.Cancel();
+        PlayNextCore(default);
+    }
+
+    private void PlayNextCore(CancellationToken horizonPlayback)
+    {
+        if (horizonPlayback.IsCancellationRequested) return;
         if (MvLayer.IsOpen) CloseMv(resume: false);
-        if (TryPlaySodaNext()) return;
+        if (TryPlaySodaNext(horizonPlayback)) return;
         TrackItem? next; string? reason; bool byRoam;
         if (_preChosenNext != null)
         {
@@ -1225,10 +1362,15 @@ public sealed partial class MainWindow : Window
             _preChosenNext = null;
         }
         else next = PickNextTrack(out reason, out byRoam);
-        if (next == null) return;
+        if (next == null)
+        {
+            if (FmActive) FmPlayNextAfterFetch(horizonPlayback);   // FM 放到头了：再要一批
+            else FinishHorizonPlaybackStart(horizonPlayback);
+            return;
+        }
 
         _nextByRoam = byRoam;
-        PlayTrack(next);
+        PlayTrack(next, horizonPlayback: horizonPlayback);
         if (reason != null) BottomTransportBar.UpdateLyricSnippet(L.T("漫游 · ") + reason);
     }
 
@@ -1242,12 +1384,14 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void TryPrefetchNext(double current, double total)
     {
-        if (HasSodaFeed) { if (total - current <= 60) _ = WarmSodaQueueAsync(); return; }
         var cur = _currentTrack;
         if (cur == null || total <= 0 || _playMode == "loop_single" || _prefetchFromId == cur.Id) return;
         if (!AudioEngineService.Instance.IsPlaying) return;
-        if (total - current > 60) return;
+        // 高潮连播时每首只放三十来秒：按高潮的结束位置算
+        double left = _hlMode && _hlEnd > 0 ? _hlEnd - current : total - current;
+        if (left > 60) return;
 
+        if (HasSodaFeed) { _ = WarmSodaQueueAsync(); return; }
         _prefetchFromId = cur.Id;
         try
         {
@@ -1277,7 +1421,7 @@ public sealed partial class MainWindow : Window
     private async void TryPlanMix(double current, double total)
     {
         var mode = State.AutoMix;
-        if (mode == "off" || _planning || _sodaChoosing || _sodaAdvancing || _currentTrack == null || _playMode == "loop_single") return;
+        if (mode == "off" || _planning || _sodaChoosing || _sodaAdvancing || _currentTrack == null || _playMode == "loop_single" || _hlMode) return;
         if (mode == "roam" && _playMode != "roam") return;
         var a = _currentTrack;
         if (a.IsCueTrack || _plannedFromId == a.Id) return;
@@ -1360,10 +1504,11 @@ public sealed partial class MainWindow : Window
         string? reason = _preChosenReason;
         _preChosenNext = null;
         _adoptingMix = true;
-        try { PlayTrack(next); }
+        try { PlayTrack(next, horizonPlayback: _horizonPlayback.Token); }
         finally { _adoptingMix = false; }
         var mp = _mixPlan; _mixPlan = null;
-        string mixText = mp != null && !mp.BeatMatched
+        string mixText = mp == null ? L.T("高潮连播")
+            : !mp.BeatMatched
             ? L.T("交叉淡入淡出")
             : L.F("节拍混音 · {0:0} BPM", next.Bpm) + (string.IsNullOrEmpty(next.Camelot) ? "" : " · " + next.Camelot);
         BottomTransportBar.UpdateLyricSnippet(reason != null ? L.T("漫游 · ") + reason + "  ·  " + mixText : mixText);
@@ -1372,6 +1517,7 @@ public sealed partial class MainWindow : Window
     private void PlayPrev()
     {
         if (_sodaChoosing || _sodaAdvancing) CancelPendingSodaPlayback();
+        _horizonPlayback.Cancel();
         if (MvLayer.IsOpen) CloseMv(resume: false);
         var tracks = LeftNavPane.Queue;
         if (tracks.Count == 0) return;
@@ -1387,13 +1533,18 @@ public sealed partial class MainWindow : Window
         }
 
         PlayTrack(tracks[prevIdx]);
-        if (HasSodaFeed) _sodaFeed?.MarkPlayed(tracks[prevIdx]);
     }
 
     private void ToggleFavorite(TrackItem track, bool fromTransport = false)
     {
         if (track.IsOnline)
         {
+            var src = Services.Cloud.CloudSources.For(track);
+            if (src is { SupportsLike: true, IsLoggedIn: true })
+            {
+                _ = ToggleCloudLikeAsync(src, track);
+                return;
+            }
             BottomTransportBar.UpdateLyricSnippet(L.T("云端曲目暂不支持“喜欢”"));
             BottomTransportBar.SetFavorite(track.IsFavorite);
             return;
@@ -1408,6 +1559,42 @@ public sealed partial class MainWindow : Window
         // “喜欢”页里取消喜欢后该曲目应立即从列表消失
         if (track == _currentTrack) _taskbarPlayerWindow?.UpdateFavorite();
         if (LeftNavPane.CurrentTab == "fav") LeftNavPane.RefreshView();
+    }
+
+    /// <summary>
+    /// 云端歌曲点爱心：直接加到（或移出）平台的“我喜欢”歌单（网易云的“我喜欢的音乐”）。
+    /// 先把爱心点亮，请求失败再改回来并提示。
+    /// </summary>
+    private async Task ToggleCloudLikeAsync(Services.Cloud.ICloudSource src, TrackItem track)
+    {
+        bool want = !track.IsFavorite;
+        SetTrackFavoriteUi(track, want);
+        bool ok = await src.SetLikedAsync(track.CloudId, want);
+        if (!ok)
+        {
+            SetTrackFavoriteUi(track, !want);
+            BottomTransportBar.UpdateLyricSnippet(L.T("同步到“我喜欢的音乐”失败，请检查网络或重新登录"));
+            return;
+        }
+        if (track == _currentTrack)
+            BottomTransportBar.UpdateLyricSnippet(want ? L.F("已添加到{0}“我喜欢的音乐”", src.DisplayName) : L.F("已从{0}“我喜欢的音乐”移除", src.DisplayName));
+    }
+
+    private void SetTrackFavoriteUi(TrackItem track, bool fav)
+    {
+        track.IsFavorite = fav;
+        if (track != _currentTrack) return;
+        BottomTransportBar.SetFavorite(fav);
+        _taskbarPlayerWindow?.UpdateFavorite();
+    }
+
+    /// <summary>云端歌曲的爱心状态以平台的“我喜欢”为准（换歌、列表取到之后同步一次）。</summary>
+    private void SyncCloudFavorite(TrackItem? track)
+    {
+        if (track is not { IsOnline: true }) return;
+        if (Services.Cloud.CloudSources.For(track) is not { SupportsLike: true } src || src.IsLiked(track.CloudId) is not bool liked) return;
+        if (track.IsFavorite == liked) return;
+        SetTrackFavoriteUi(track, liked);
     }
 
     private void SeekBy(double deltaSeconds)
@@ -1598,18 +1785,28 @@ public sealed partial class MainWindow : Window
 
     private bool IsLoaded() => Content is FrameworkElement fe && fe.IsLoaded;
 
+    private readonly RectangleGeometry _sidebarClip = new();
+
     private void SidebarHost_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        // 宽度收缩过程中裁剪侧栏，避免内容溢出到舞台上
-        SidebarHost.Clip = new RectangleGeometry { Rect = new Windows.Foundation.Rect(0, 0, e.NewSize.Width, e.NewSize.Height) };
+        // 宽度收缩过程中裁剪侧栏，避免内容溢出到舞台上（复用同一个几何体，动画时每帧只改矩形）
+        _sidebarClip.Rect = new Windows.Foundation.Rect(0, 0, e.NewSize.Width, e.NewSize.Height);
+        if (SidebarHost.Clip != _sidebarClip) SidebarHost.Clip = _sidebarClip;
     }
 
-    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _sidebarTimer;
+    private bool _sidebarAnimating;
+    private double _sidebarFrom, _sidebarTo, _sidebarStart;
+    private readonly System.Diagnostics.Stopwatch _sidebarClock = System.Diagnostics.Stopwatch.StartNew();
+    private const double SidebarAnimMs = 240;
 
-    /// <summary>侧栏宽度缓动（easeOutCubic，约 240ms）。</summary>
+    /// <summary>
+    /// 侧栏宽度缓动（easeOutCubic，约 240ms），跟着屏幕刷新逐帧推进。
+    /// 动画期间舞台固定为最终宽度、只随侧栏边缘平移：舞台每改一次宽度，歌词就要整页重新排版、重建绘制缓冲区，
+    /// 逐帧改宽度会一卡一卡的；现在整个过程里舞台只在开始时排一次版。
+    /// </summary>
     private void AnimateSidebar(double target, bool animate)
     {
-        _sidebarTimer?.Stop();
+        StopSidebarAnimation();
         double from = SidebarColumn.Width.Value;
         if (!animate || Math.Abs(from - target) < 1)
         {
@@ -1618,23 +1815,43 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        // 展开显示完整侧栏，折叠显示竖排图标栏（两者带淡入淡出）
-        ShowSidebarPart(target > SidebarRailWidth + 1);
-        var start = DateTime.UtcNow;
-        const double ms = 240;
-        _sidebarTimer = DispatcherQueue.CreateTimer();
-        _sidebarTimer.Interval = TimeSpan.FromMilliseconds(8);
-        _sidebarTimer.Tick += (s, e) =>
+        // 展开：先把完整侧栏显示出来；收起：等动画结束再隐藏，收的过程中还看得到内容
+        if (target > from) ShowSidebarPart(true);
+        if (StageGrid.Parent is FrameworkElement workspace && workspace.ActualWidth > target)
         {
-            double t = Math.Min(1, (DateTime.UtcNow - start).TotalMilliseconds / ms);
-            double eased = 1 - Math.Pow(1 - t, 3);
-            SidebarColumn.Width = new GridLength(from + (target - from) * eased);
-            if (t >= 1)
-            {
-                _sidebarTimer?.Stop();
-            }
-        };
-        _sidebarTimer.Start();
+            StageGrid.Width = workspace.ActualWidth - target;
+            StageGrid.HorizontalAlignment = HorizontalAlignment.Left;
+        }
+        _sidebarFrom = from;
+        _sidebarTo = target;
+        _sidebarStart = -1;          // 第一帧才开始计时：显示侧栏那一下的排版不会吃掉动画的开头
+        _sidebarAnimating = true;
+        CompositionTarget.Rendering += OnSidebarFrame;
+    }
+
+    private void OnSidebarFrame(object? sender, object e)
+    {
+        double now = _sidebarClock.Elapsed.TotalMilliseconds;
+        if (_sidebarStart < 0) _sidebarStart = now;
+        double t = Math.Min(1, (now - _sidebarStart) / SidebarAnimMs);
+        double eased = 1 - Math.Pow(1 - t, 3);
+        SidebarColumn.Width = new GridLength(Math.Round(_sidebarFrom + (_sidebarTo - _sidebarFrom) * eased));
+        if (t >= 1)
+        {
+            SidebarColumn.Width = new GridLength(_sidebarTo);
+            StopSidebarAnimation();
+            ShowSidebarPart(_sidebarTo > SidebarRailWidth + 1);
+        }
+    }
+
+    private void StopSidebarAnimation()
+    {
+        if (!_sidebarAnimating) return;
+        _sidebarAnimating = false;
+        CompositionTarget.Rendering -= OnSidebarFrame;
+        // 舞台恢复自适应宽度（此时宽度正好等于它占的列宽，不会再触发重排）
+        StageGrid.Width = double.NaN;
+        StageGrid.HorizontalAlignment = HorizontalAlignment.Stretch;
     }
 
     private void ShowSidebarPart(bool full)
@@ -1690,6 +1907,11 @@ public sealed partial class MainWindow : Window
         SetSidebarOpen(!_isSidebarOpen);
     }
 
+    private async void DiscoverReport_Click(object sender, RoutedEventArgs e) =>
+        await Dialogs.ListeningReportDialog.ShowAsync(Content.XamlRoot);
+
+    private void DiscoverMap_Click(object sender, RoutedEventArgs e) => LeftNavPane.ShowAcousticMap();
+
     private void DesktopLyricBtn_Click(object sender, RoutedEventArgs e) => ToggleDesktopLyric();
 
     private void ToggleDesktopLyric()
@@ -1698,6 +1920,7 @@ public sealed partial class MainWindow : Window
         if (_desktopLyricWindow == null)
         {
             _desktopLyricWindow = new DesktopLyricWindow();
+            _desktopLyricWindow.PlayPauseRequested += ToggleAuxiliaryAudioPlayback;
             _desktopLyricWindow.PrevRequested += (s, ev) => PlayPrev();
             _desktopLyricWindow.NextRequested += (s, ev) => PlayNext();
             _desktopLyricWindow.ClosedByUser += (s, ev) =>
@@ -1773,6 +1996,7 @@ public sealed partial class MainWindow : Window
         {
             _miniPlayerWindow = new MiniPlayerWindow();
             ThemeService.Apply(_miniPlayerWindow, State.Theme);
+            _miniPlayerWindow.PlayPauseRequested += ToggleAuxiliaryAudioPlayback;
             _miniPlayerWindow.PrevRequested += (s, ev) => PlayPrev();
             _miniPlayerWindow.NextRequested += (s, ev) => PlayNext();
             _miniPlayerWindow.SeekRequested += (s, pos) =>
@@ -1846,6 +2070,7 @@ public sealed partial class MainWindow : Window
 
     private void LyricMenu_Opening(object? sender, object e)
     {
+        UpdateAiLyricMenu();
         SwapPairsItem.IsEnabled = StageLyricsControl.HasPairedLines;
         SwapPairsItem.IsChecked = StageLyricsControl.SwapPairs;
         ToolTipService.SetToolTip(SwapPairsItem, SwapPairsItem.IsEnabled
@@ -2014,6 +2239,7 @@ public sealed partial class MainWindow : Window
     {
         var source = Services.Cloud.CloudSources.For(track);
         if (source == null || !source.SupportsMv || MvLayer.IsOpen) return;
+        _horizonPlayback.Cancel();
         CrashReporter.Note($"播放 MV：{track.Artist} - {track.Title}");
         if (ImmersiveLayer.IsOpen) CloseImmersive();
         if (GalleryLayer.Visibility == Visibility.Visible) CloseGallery();
@@ -2067,12 +2293,36 @@ public sealed partial class MainWindow : Window
     {
         GalleryLayer.Load(LibraryService.Instance.Tracks);
         GalleryLayer.SetCurrent(_currentTrack);
-        GalleryLayer.SetIsPlaying(AudioEngineService.Instance.IsPlaying);
         GalleryLayer.Visibility = Visibility.Visible;
         GalleryLayer.PlayOpenAnimation();
     }
 
-    private void CloseGallery() => GalleryLayer.Visibility = Visibility.Collapsed;
+    private void CloseGallery()
+    {
+        GalleryLayer.Visibility = Visibility.Collapsed;
+        GalleryLayer.ReleaseImages();   // 几十上百张封面，关掉后不必一直占着内存
+        ScheduleMemoryTrim();
+    }
+
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _trimTimer;
+
+    /// <summary>
+    /// 换歌 / 关掉画廊几秒后做一次后台垃圾回收：托管堆很小（约 20 MB），.NET 很少主动回收，
+    /// 而换下来的封面图片背后的原生内存（含显存）要等回收时才释放，不回收的话会随着切歌越积越多。
+    /// </summary>
+    private void ScheduleMemoryTrim()
+    {
+        _trimTimer ??= DispatcherQueue.CreateTimer();
+        _trimTimer.Stop();
+        _trimTimer.Interval = TimeSpan.FromSeconds(4);
+        _trimTimer.IsRepeating = false;
+        _trimTimer.Tick -= TrimTick;
+        _trimTimer.Tick += TrimTick;
+        _trimTimer.Start();
+    }
+
+    private static void TrimTick(Microsoft.UI.Dispatching.DispatcherQueueTimer s, object e)
+        => GC.Collect(2, GCCollectionMode.Forced, blocking: false);
 
     private void ToggleImmersive()
     {
@@ -2207,6 +2457,7 @@ public sealed partial class MainWindow : Window
     /// <summary>沉浸层打开时，同步当前曲目与歌词。</summary>
     private void SyncImmersive()
     {
+        OfferLyricsToAi();   // 歌词每次变化后都会走到这里：顺便交给 AI 歌词索引（防抖，开了 AI 才做）
         if (!ImmersiveLayer.IsOpen) return;
         ImmersiveLayer.SetTrack(_currentTrack);
         ImmersiveLayer.SetPlaying(AudioEngineService.Instance.IsPlaying);
@@ -2243,8 +2494,12 @@ public sealed partial class MainWindow : Window
                 RequestedTheme = ThemeService.ToElementTheme(State.Theme)
             };
 
+            dialog.HorizonChanged += ConfigureHorizon;
+            dialog.HorizonPreview += PreviewHorizon;
+            dialog.HorizonDemo += RunHorizonPreview;
+            dialog.Closed += (_, _) => FinishHorizonPreview();
+            dialog.HorizonStatus = () => _horizonStatus;
             dialog.BackdropChanged += ApplyBackdrop;
-            dialog.TaskbarPlayerChanged += SetTaskbarPlayerEnabled;
             dialog.ThemeChanged += theme =>
             {
                 ThemeService.Apply(this, theme);

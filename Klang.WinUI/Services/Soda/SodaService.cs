@@ -23,14 +23,13 @@ public sealed partial class SodaService
     public string UserId => _session.UserId;
     public string AvatarUrl => _session.AvatarUrl;
 
-    private const string ProtocolVersionCode = "3070000";
-
     private readonly SodaSession _session;
     private readonly SodaCache _cache;
     private readonly string _root;
     private SodaHttp? _http;
     private SodaNodeBridge? _bridge;
     private SodaNative.Components? _components;
+    private readonly object _nativeLock = new();
     private bool _registered;
     private string? _nativeNote;
     private string _deviceId = "";
@@ -59,51 +58,39 @@ public sealed partial class SodaService
 
     private SodaHttp CreateHttp() => new(
         () => _session.IsLoggedIn ? _session.CookieHeader : null,
-        () => _deviceId, () => _installId, () => _session.IsLoggedIn, SignAsync);
+        () => _deviceId, () => _installId, () => _session.IsLoggedIn, SignAsync, GetClientVersion);
 
-    /// <summary>签名器：只有原生桥可用时才会返回头；返回 null 表示当前没有签名能力。</summary>
-    /// <summary>懒初始化原生组件与 Node 桥；失败返回 false，不伪造能力。</summary>
-    /// <summary>只保留当前版本/路径对应的暂存目录，清理旧副本。</summary>
-    private void PruneStagedNative(string keepRoot)
+    private SodaClientVersion GetClientVersion()
     {
-        try
-        {
-            var root = Path.GetDirectoryName(keepRoot);
-            if (root == null || !Directory.Exists(root)) return;
-            foreach (var dir in Directory.GetDirectories(root))
-            {
-                if (string.Equals(dir, keepRoot, StringComparison.OrdinalIgnoreCase)) continue;
-                try { Directory.Delete(dir, true); } catch { }
-            }
-        }
-        catch { }
+        EnsureNative();
+        return _components?.Version ?? SodaClientVersion.Legacy;
     }
 
     private bool EnsureNative()
     {
-        if (_bridge != null && _components != null) return true;
-        if (_components == null)
+        lock (_nativeLock)
         {
-            _components = SodaNative.Locate(out var note);
-            _nativeNote = note;
-            if (_components == null) return false;
-            // 组件可能散落在官方安装目录各处：把三件公共组件复制到私有同目录，普通启动不依赖 work 环境。
-            var stagedRoot = Path.Combine(_root, "native", SodaNative.StageKey(_components));
-            var staged = SodaNative.Stage(_components, stagedRoot);
-            if (staged == null)
+            if (_bridge != null) return true;
+            if (_components == null)
             {
-                _nativeNote = "无法把原生组件暂存到私有目录";
-                return false;
+                var installed = SodaNative.Locate(out _nativeNote);
+                if (installed == null) return false;
+                var stagedRoot = Path.Combine(_root, "native", SodaNative.StageKey(installed));
+                _components = SodaNative.Stage(installed, stagedRoot);
+                if (_components == null)
+                {
+                    _nativeNote = $"无法暂存官方汽水音乐 {installed.Version.Name} 的运行组件";
+                    return false;
+                }
             }
-            _components = staged;
-            PruneStagedNative(stagedRoot);
+            var node = SodaNative.FindNode();
+            if (node == null) { _nativeNote = "未找到 Node 运行时"; return false; }
+            var script = Path.Combine(AppContext.BaseDirectory, "Runtime", "Soda", "helper.mjs");
+            if (!File.Exists(script)) { _nativeNote = "缺少 Runtime/Soda/helper.mjs"; return false; }
+            _bridge = new SodaNodeBridge(node, script, _components.Root);
+            _nativeNote = null;
+            return true;
         }
-        var node = SodaNative.FindNode();
-        if (node == null) { _nativeNote = "未找到 Node 运行时"; return false; }
-        var script = Path.Combine(AppContext.BaseDirectory, "Runtime", "Soda", "helper.mjs");
-        if (!File.Exists(script)) { _nativeNote = "缺少 Runtime/Soda/helper.mjs"; return false; }
-        _bridge ??= new SodaNodeBridge(node, script, _components.Root);
-        return true;
     }
 
     private async Task<IReadOnlyDictionary<string, string>?> SignAsync(
@@ -188,20 +175,17 @@ public sealed partial class SodaService
     {
         if (!EnsureNative())
             throw new SodaException(SodaErrorKind.Unavailable,
-                _nativeNote ?? "未找到官方汽水音乐 3.7.0 原生组件，请确认该版本已安装");
-
-        if (_registered && _deviceId.Length > 0 && _installId.Length > 0)
-        {
-            return new SodaDeviceInfo(_deviceId, _installId, ProtocolVersionCode);
-        }
+                _nativeNote ?? "未找到可用的官方汽水音乐运行组件");
 
         var components = _components!;
-        var bridge = _bridge!;
+        if (_registered && _deviceId.Length > 0 && _installId.Length > 0)
+            return new SodaDeviceInfo(_deviceId, _installId, components.Version.Code);
 
-        var data = await bridge.InvokeAsync("register", new
+        var data = await _bridge!.InvokeAsync("register", new
         {
             deviceId = _deviceId,
             installId = _installId,
+            clientVersion = components.Version.Name,
             deviceNode = components.DeviceNode,
             bdmsNode = components.BdmsNode,
             metaSec = components.MetaSec,
@@ -217,7 +201,7 @@ public sealed partial class SodaService
         _registered = true;
         SaveDeviceIds();
         _http = CreateHttp();
-        return new SodaDeviceInfo(_deviceId, _installId, ProtocolVersionCode);
+        return new SodaDeviceInfo(_deviceId, _installId, components.Version.Code);
     }
 
     private void SaveDeviceIds()
@@ -458,7 +442,8 @@ public sealed partial class SodaService
             throw new SodaException(SodaErrorKind.Auth, "Cookie 格式无效");
 
         var gen = Generation;
-        var http = new SodaHttp(() => normalized, () => _deviceId, () => _installId, () => true);
+        var http = new SodaHttp(() => normalized, () => _deviceId, () => _installId, () => true,
+            clientVersion: GetClientVersion);
         using var doc = await http.GetAsync("/luna/pc/me", null, ct).ConfigureAwait(false);
         var info = ParseUser(doc.RootElement);
         if (info == null) throw new SodaException(SodaErrorKind.Auth, "登录校验失败：未返回账号信息");

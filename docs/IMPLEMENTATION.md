@@ -21,6 +21,7 @@
 - `MainWindow.Soda.cs`：把模式选择与曲目选择接到主播放器，取消旧选择、准备音源并同步舞台。
 - `Services/Cloud/CloudSources.cs` 和 `Services/Soda/SodaCloudSource.cs`：统一路由网易云、QQ 音乐和汽水的音源、歌词、预缓冲与队列快照；汽水保留独立侧栏及 WebView2 登录。
 - `Services/SodaFeedQueue.cs`：保存当前模式、按汽水曲目 ID 去重、接近队尾继续取批次；切换模式后丢弃旧任务结果。
+- `Services/Cloud/OnlineQueueSnapshot.cs` 保存最多 1000 首云端曲目。队列追加或当前曲目超出保存范围时重建快照，播放本地歌曲时清空。
 - `Models/TrackItem.cs`：标识在线来源和汽水曲目，不把不同来源的 ID 混在一起。
 
 ## 汽水服务、登录与缓存
@@ -41,6 +42,14 @@
 
 API 客户端只向 `api.qishui.com` 附带当前 Klang Soda 会话 Cookie；媒体和图片 CDN 不附带该 Cookie。扫码临时浏览器按官方流程与认证/验证服务交换站点数据，必要时加载固定版本 React/ReactDOM CDN。会话只在接口验证后接收，取消或失败保留原账号。实现不会导入官方客户端的已登录账号。
 
+## FH6 游戏联动
+
+`MainWindow.Horizon.cs` 根据游戏进程、前台窗口、驾驶状态和数据时效决定是否允许手柄切歌。音量和按键不会改变游戏设置。
+
+- `Services/HorizonRadio.cs` 接收本机 UDP 数据，判断驾驶、停车和遥测暂停，管理音量变化和自动起播。
+- `Services/HorizonGamepads.cs` 分别跟踪四个 XInput 槽位的按键变化。多个槽位同时报告同一方向时只切一首。
+- `Services/HorizonDiagnostics.cs` 实现可选的限时本地诊断。启用方式和实机检查步骤见 [FH6 联动说明](FH6.md)。
+
 ## 独立项目的边界
 
 `AppIdentity` 定义仓库、应用标识和资料目录名称。默认数据、所有缓存和错误日志都归属 `KlangSoda`；安装 AppId、目录和快捷方式与上游分开。`UpdateService` 支持四段修订号，只读本项目发布列表；没有独立发布时不回退到上游安装包。
@@ -51,4 +60,4 @@ API 客户端只向 `api.qishui.com` 附带当前 Klang Soda 会话 Cookie；媒
 
 `BundleSodaNode.ps1` 固定下载官方 Node.js 24.22.1 x64，核验 SHA-256，附完整 LICENSE 和下载记录。`PreparePublish.ps1` 附带隐私/来源说明，并在干净已提交的工作区导出匹配源码 ZIP。官方三件原生组件和用户资料不进入发布包。
 
-GitHub 工作流的 WinUI 作业负责自包含 publish、准备 Node/说明/源码、验证关键文件、ZIP 和 Inno Setup。Qt 作业默认不启用；没有自动发布 Release 的步骤。更多运行细节见 [RUNTIME.md](RUNTIME.md)，第三方来源见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
+GitHub 工作流的 WinUI 作业先运行 `tests/Soda` 和 `tests/Horizon`，再进行自包含构建、准备运行依赖及对应源码、验证关键文件、生成 ZIP 和 Inno Setup 安装包。Qt 作业默认关闭。工作流不会自动发布 Release。更多运行细节见 [RUNTIME.md](RUNTIME.md)，第三方来源见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。

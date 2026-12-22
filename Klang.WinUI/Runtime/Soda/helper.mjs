@@ -1,6 +1,6 @@
 // Klang · 汽水原生组件桥（隐藏 Node 子进程）
 // 约束：只走 stdin/stdout 单行 JSON；不接受命令行参数里的凭据；不写日志。
-// 依赖：官方 3.7.0 的 device.node / bdms.node / metasecml.dll（由调用方给出绝对路径）。
+// 依赖：同一版本的官方 device.node / bdms.node / metasecml.dll（由调用方给出绝对路径）。
 import { createRequire } from 'node:module';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
@@ -40,6 +40,8 @@ function decorate(deviceNode, payload) {
 }
 
 async function register(p) {
+  const appVersion = p.clientVersion ?? '3.7.0';
+  if (!['3.7.0', '3.9.0'].includes(appVersion)) throw new Error('不支持的汽水组件版本');
   const cdid = p.deviceId || crypto.randomUUID();
   const serial = (() => { try { return require('node:os').hostname(); } catch { return 'klang'; } })();
   const payload = {
@@ -47,7 +49,7 @@ async function register(p) {
       device_id: '', install_id: '', os: 'Windows', device_platform: 'PC',
       sdk_version: '1.0', sdk_version_code: 1, aid: 386088, mc: '00:00:00:00:00:00',
       channel: 'official', package: 'com.soda.music', language: 'zh-CN',
-      app_version: '3.7.0', os_version: require('node:os').release(), device_model: 'no detected',
+      app_version: appVersion, os_version: require('node:os').release(), device_model: 'no detected',
       time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       tz_name: Intl.DateTimeFormat().resolvedOptions().timeZone, tz_offset: 0,
       resolution: 'no detected', app_region: 'cn', app_language: 'zh-CN',
@@ -56,7 +58,7 @@ async function register(p) {
     gen_time: Date.now(), magic_tag: 'ss_app_log',
   };
   const body = decorate(p.deviceNode, gzipSync(Buffer.from(JSON.stringify(payload))));
-  const query = new URLSearchParams({ aid: '386088', channel: 'official', os: 'Windows', device_platform: 'PC', app_version: '3.7.0' });
+  const query = new URLSearchParams({ aid: '386088', channel: 'official', os: 'Windows', device_platform: 'PC', app_version: appVersion });
   const res = await post(`https://api.qishui.com/service/2/desktop/device_register/?${query}`, { 'content-type': 'application/octet-stream' }, body);
   let json = {};
   try { json = JSON.parse(res.text); } catch { throw new Error('device_register 返回非 JSON'); }

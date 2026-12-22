@@ -26,6 +26,7 @@ public sealed class MetadataService
 
     private readonly Channel<TrackItem> _queue = Channel.CreateUnbounded<TrackItem>();
     private readonly HashSet<string> _queued = new();
+    private readonly Dictionary<string, int> _fails = new();   // 每首歌请求失败的次数（本次运行）
     private readonly string _coverDir;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
     private bool _started;
@@ -53,7 +54,15 @@ public sealed class MetadataService
         Directory.CreateDirectory(_coverDir);
     }
 
-    public static bool NeedsCover(TrackItem t) => string.IsNullOrEmpty(t.CoverPath) || !File.Exists(t.CoverPath);
+    public static bool NeedsCover(TrackItem t)
+    {
+        var p = t.CoverPath;
+        if (string.IsNullOrEmpty(p) || !File.Exists(p)) return true;
+        // 封面文件打不开（以前从歌曲里提取到的非图片数据）也算没有封面；结果按路径缓存，免得每次都读文件
+        return !_validCover.GetOrAdd(p, LibraryService.FileLooksLikeImage);
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _validCover = new(StringComparer.OrdinalIgnoreCase);
 
     public static bool NeedsEnrich(TrackItem t) =>
         !t.IsOnline && !t.IsCueTrack && !t.MetaChecked &&
@@ -87,6 +96,19 @@ public sealed class MetadataService
             }
             catch { }
             lock (_queued) _queued.Remove(t.Id);
+
+            // 请求失败（没标成已查过、也还需要补）：多半是网易云限流，歇一会儿再把它放回队尾，最多重试 3 次
+            if (NeedsEnrich(t))
+            {
+                int n;
+                lock (_fails) { _fails.TryGetValue(t.Id, out n); _fails[t.Id] = ++n; }
+                if (n <= 3)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(20 * n));
+                    lock (_queued) { if (_queued.Add(t.Id)) _queue.Writer.TryWrite(t); }
+                    continue;
+                }
+            }
             await Task.Delay(1500);
         }
     }
@@ -143,12 +165,29 @@ public sealed class MetadataService
 
     private async Task<TrackItem?> FindMatchAsync(TrackItem t)
     {
-        var results = await NeteaseService.Instance.SearchAsync(Keyword(t), 8);
+        // 请求失败要抛出去：不能当成“没搜到”把歌曲标成已查过（网易云短时间搜太多会限流）
+        var results = await NeteaseService.Instance.TrySearchAsync(Keyword(t), 8)
+            ?? throw new InvalidOperationException("search failed");
         return results.Select(c => (c, s: Score(t, c))).Where(x => x.s >= 60)
             .OrderByDescending(x => x.s).Select(x => x.c).FirstOrDefault();
     }
 
     #endregion
+
+    /// <summary>
+    /// 只找这首本地歌对应的网易云歌曲 id（看评论等要用），不改歌名、封面这些信息。
+    /// 已经有就直接返回；找不到返回 null；请求失败抛出异常。
+    /// </summary>
+    public async Task<string?> MatchNeteaseIdAsync(TrackItem t)
+    {
+        if (t.IsOnline) return null;
+        if (!string.IsNullOrEmpty(t.MetaNeteaseId)) return t.MetaNeteaseId;
+        var m = await FindMatchAsync(t);
+        if (m == null) return null;
+        t.MetaNeteaseId = m.CloudId;
+        SaveLibraryOnUi();
+        return m.CloudId;
+    }
 
     /// <summary>补全封面 / 专辑 / 歌手。成功补到任何一项返回 true。无论结果都标记为已尝试。</summary>
     public async Task<bool> EnrichAsync(TrackItem t)
